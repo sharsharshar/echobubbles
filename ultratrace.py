@@ -1,11 +1,11 @@
-%pip install matplotlib
+# %pip install matplotlib
 
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
 
 
-f = h5py.File("ultratrace_ulm/sample_ultratrace.h5", "r")
+f = h5py.File("sample_ultratrace.h5", "r")
 list(f.keys())
 
 cfg = dict(f["config"].attrs)
@@ -58,7 +58,7 @@ ang, row = 0, 4        # transmit angle, elevation row
 d = iq[k + lag, ang, row] - iq[k, ang, row]     # complex difference, (134 elements, 120 samples)
 m = np.abs(d).T                                 # -> (samples, elements)
 
-plt.imshow(20 * np.log10(m / m.max() + 1e-12), cmap="gray", vmin=-30,
+plt.imshow(20 * np.log10(m / ref + 1e-12), cmap="gray", vmin=-30,
            extent=extent, aspect="auto")
 plt.show()
 
@@ -74,3 +74,66 @@ for i, ax in enumerate(axes):
               extent=extent, aspect="auto")
     ax.axis("off")
 plt.show()
+# %% every 40th pulse, overlaid
+# %% every 40th pulse, overlaid
+dz = cfg["speed_of_sound_m_s"] / (2 * cfg["sampling_rate_hz"])    # 0.256 mm per sample
+depth_mm = (cfg["start_depth_m"] + np.arange(n_s) * dz) * 1e3
+plt.plot(depth_mm, np.abs(iq[::40, 0, 4, 67, :]).T, lw=0.8)
+plt.show()
+
+# %% differenced frame: fast-time vs sensor index
+k, lag = 100, 1        # which frame, and how many frames apart to subtract
+ang, row = 0, 4        # transmit angle, elevation row
+
+ref = np.abs(iq[k, ang, row]).max()             # define BEFORE using it
+d = iq[k + lag, ang, row] - iq[k, ang, row]     # (134 elements, 120 samples)
+m = np.abs(d).T                                 # -> (samples, elements)
+
+plt.imshow(20 * np.log10(m / ref + 1e-12), cmap="gray", vmin=-30,
+           extent=extent, aspect="auto")
+plt.show()
+
+# how much survived the subtraction, relative to the raw frame
+print(np.abs(d).mean() / np.abs(iq[k, ang, row]).mean())
+
+# %% the same difference at 6 consecutive frames
+k, lag = 100, 1        # restated so this cell doesn't rely on stale loop variables
+ang, row = 0, 4
+
+fig, axes = plt.subplots(1, 6, figsize=(20, 4))
+ref = np.abs(iq[k, ang, row]).max()
+for i, ax in enumerate(axes):
+    d = iq[k + i + lag, ang, row] - iq[k + i, ang, row]
+    m = np.abs(d).T
+    ax.imshow(20 * np.log10(m / ref + 1e-12), cmap="gray", vmin=-30,
+              extent=extent, aspect="auto")
+    ax.axis("off")
+plt.show()
+# %% phase of the same channel, every 40th pulse, overlaid
+plt.plot(depth_mm, np.angle(iq[::40, 0, 4, 67, :]).T, lw=0.8)
+plt.xlabel("depth (mm)")
+plt.ylabel("phase (rad)")
+plt.show()
+
+
+
+
+# We want to measure how much the echo's phase changes between
+# two consecutive pulses at each depth, because that is where bubble movement
+# shows up, but subtracting raw angles breaks when the phase wraps at plus minus pi,
+# so we multiply one pulse by the conjugate of the other and take the angle of the
+# result.
+#
+
+# z2 * z1* = r1r2e^{i(theta2 - theta1)}
+
+k = 100
+
+# frame 1
+a = iq[k, 0, 4, 67, :]
+
+# frame 2
+b = iq[k + 1, 0, 4, 67, :]
+
+res = b * np.conj(a)
+angle = np.angle(res)
