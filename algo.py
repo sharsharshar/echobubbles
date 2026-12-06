@@ -53,29 +53,41 @@ def preprocess(iq, cfg, xp=np):
 iq = preprocess(iq_raw, cfg)
 
 
-# D2: delay and sum
+# D4: geometry (3d grid, transmit arrivals from the real per-element delays)
 
-def build_grid(y=0.0):
-    # same x/z grid as microbubbles build_grid, one y plane
-    # spacing lambda/2 * coarseness, x spans twice the array (large_fov)
+def build_grid(planes=None):
+    # same grid as microbubbles build_grid, points in (z, y, x) order -> pts (P, 3), axes x, y, z
+    # spacing lambda/2 * coarseness, x spans twice the array (large_fov), y spans the rows' height
+    # planes picks a subset of the y planes (all 25 is ~1M points)
     lam_half = c / (2 * f0)
     fov = 4 if cfg["xlarge_fov"] else 2 if cfg["large_fov"] else 1
     x_half = 208e-6 * cfg["tx_az_half_aperture"] * fov
+    y_half = 208e-6 * 8 * 4 / 2 ** cfg["elev_switch_matrix_mode"]
     z0, z1 = cfg["start_depth_m"], cfg["end_depth_m"]
     x = np.linspace(-x_half, x_half, round(2 * x_half / (lam_half * cfg["x_coarseness"])))
+    y = np.linspace(-y_half, y_half, cfg["num_elev_planes"]) + cfg["y_offset"]
     z = np.linspace(z0, z1, round((z1 - z0) / (lam_half * cfg["z_coarseness"])))
-    Z, X = np.meshgrid(z, x, indexing="ij")
-    pts = np.stack([X.ravel(), np.full(X.size, y), Z.ravel()], axis=-1)  # (P, 3)
-    return pts, x, z
+    if planes is not None:
+        y = y[planes]
+    Z, Y, X = np.meshgrid(z, y, x, indexing="ij")
+    pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=-1)
+    return pts, x, y, z
 
 def tx_arrival(pts, el_pos, delays):
     # (P, 3), (N, 3), (N,) -> (P,)
     # first moment any element's pulse reaches each point, works for any wave shape
     t = np.full(len(pts), np.inf)
-    for i in range(0, len(el_pos), n_el):  # one row at a time to keep memory at (P, E)
-        dist = np.linalg.norm(pts[:, None, :] - el_pos[None, i:i + n_el, :], axis=-1)
-        t = np.minimum(t, (delays[i:i + n_el] + dist / c).min(axis=1))
+    for n in range(len(el_pos)):  # one element at a time keeps memory at (P,)
+        t = np.minimum(t, delays[n] + np.linalg.norm(pts - el_pos[n], axis=1) / c)
     return t
+
+def tx_arrivals(pts):
+    # (P, 3) -> (A, P), geometry only, same for every frame so compute once per grid
+    rx = el_pos.reshape(-1, 3)
+    return np.stack([tx_arrival(pts, rx, tx_el_delays[a].ravel()) for a in range(n_ang)])
+
+
+# D2: delay and sum
 
 def tukey(r, alpha=0.5):
     # 1 in the middle, cosine taper to 0 at r = 1
@@ -100,43 +112,75 @@ def das(ch, rx_pos, t_tx, pts, f_number=cfg["f_number"]):
         out += np.where(ok, tukey(r) * s * np.exp(2j * np.pi * f0 * tau), 0)  # iq phase correction
     return out
 
-def beamform_frame(iq_frame, pts):
-    # (A, R, E, S) -> (P,), all angles compounded
+def beamform_frame(iq_frame, pts, t_tx):
+    # (A, R, E, S), (P, 3), (A, P) -> (P,), all angles compounded
     rx = el_pos.reshape(-1, 3)
     out = np.zeros(len(pts), dtype=np.complex64)
     for a in range(len(iq_frame)):
-        t_tx = tx_arrival(pts, rx, tx_el_delays[a].ravel())
-        out += das(iq_frame[a].reshape(-1, n_s), rx, t_tx, pts)
+        out += das(iq_frame[a].reshape(-1, n_s), rx, t_tx[a], pts)
     return out
+
+
+# D5: clutter filter on channels, before das
+# das is linear and differencing only touches frames, so das(diff) == diff(das)
+# but the diff runs on ~1M channel samples per frame instead of ~1M voxels x angles
+
+def remove_clutter(block, lag):
+    # (F, ...) -> (F - lag, ...)
+    # lag is essentially a bubble speed filter
+    return block[lag:] - block[:-lag]
 
 
 # checks
 
-# D3: compare against mach's output for the same frame (reference_slice.h5, from fetch_reference.py)
-# reference is the y = 0 plane (index 12 of 25) with spatial tgc applied, so magnitudes differ by a smooth map
+# compare against mach's output (reference_slice.h5 from fetch_reference.py, frames 99-101)
+# reference has their spatial tgc applied, so magnitudes differ by a smooth map
 
 ref = h5py.File("reference_slice.h5", "r")
+ref_img = lambda k, planes: ref["compound_image"][k - ref.attrs["frame_start"]][planes].transpose(1, 0, 2)  # -> (z, y, x)
+
+def corr(a, b):
+    # complex and log-magnitude correlation, ignoring pixels with no data
+    m = (np.abs(a) > 0) & (np.abs(b) > 0)
+    cplx = np.abs(np.vdot(a[m], b[m])) / (np.linalg.norm(a[m]) * np.linalg.norm(b[m]))
+    logm = np.corrcoef(np.log(np.abs(a[m])), np.log(np.abs(b[m])))[0, 1]
+    return round(float(cplx), 3), round(float(logm), 3)
+
+db = lambda x: 20 * np.log10(np.abs(x) / np.abs(x).max() + 1e-12)
+
+# D3/D4: a few y planes of frame 100 (all 25 takes ~20 min on cpu)
 k = 100
-R = ref["compound_image"][k - ref.attrs["frame_start"], 12]  # (Z, X)
+planes = [0, 6, 12, 18]
+pts, gx_img, gy_img, gz_img = build_grid(planes)
+shape = (len(gz_img), len(planes), len(gx_img))
+print("grid matches:", all(np.allclose(ref[f"grid/{a}"][:, planes].ravel(), pts[:, i]) for i, a in enumerate("xyz")))
 
-pts, gx_img, gz_img = build_grid()
-print("grid matches:", np.allclose(ref["grid/x"][0, 12], gx_img), np.allclose(ref["grid/z"][:, 12, 0], gz_img))
+t_tx = tx_arrivals(pts)
+vol = beamform_frame(iq[k], pts, t_tx).reshape(shape)
+R = ref_img(k, planes)
+for i, p in enumerate(planes):
+    print(f"plane {p:2d} (y = {gy_img[i] * 1e3:+.2f} mm)  complex, log-mag corr:", corr(vol[:, i], R[:, i]))
 
-img = beamform_frame(iq[k], pts).reshape(R.shape)
-
-m = (np.abs(img) > 0) & (np.abs(R) > 0)
-print("complex corr:", np.abs(np.vdot(img[m], R[m])) / (np.linalg.norm(img[m]) * np.linalg.norm(R[m])))
-print("log-mag corr:", np.corrcoef(np.log(np.abs(img[m])), np.log(np.abs(R[m])))[0, 1])
+# D5: differencing the channels then beamforming vs mach's frame k+1 minus frame k
+d = remove_clutter(iq, 1)  # (F - 1, A, R, E, S)
+i0 = planes.index(12)
+vol_d = beamform_frame(d[k], pts, t_tx).reshape(shape)
+R_d = ref_img(k + 1, planes) - R
+print("diff, y = 0  complex, log-mag corr:", corr(vol_d[:, i0], R_d[:, i0]))
+print("diff survives:", np.abs(vol_d).mean() / np.abs(vol).mean())
 
 ext = [gx_img[0] * 1e3, gx_img[-1] * 1e3, gz_img[-1] * 1e3, gz_img[0] * 1e3]
-db = lambda x: 20 * np.log10(np.abs(x) / np.abs(x).max() + 1e-12)
-fig, axes = plt.subplots(1, 3, figsize=(18, 4.5), sharey=True)
-axes[0].imshow(db(img), cmap="gray", vmin=-40, extent=ext)
-axes[0].set_title(f"ours, frame {k}")
-axes[1].imshow(db(R), cmap="gray", vmin=-40, extent=ext)
-axes[1].set_title("mach")
-im = axes[2].imshow(np.log10(np.where(m, np.abs(R) / np.maximum(np.abs(img), 1e-9), np.nan)), extent=ext)
-axes[2].set_title("log10 |mach / ours|  (should be smooth = their tgc)")
-plt.colorbar(im, ax=axes[2])
-axes[0].set_ylabel("z (mm)")
+fig, axes = plt.subplots(2, 3, figsize=(18, 9), sharex=True, sharey=True)
+for row, (a, b, name) in enumerate([(vol, R, "frame"), (vol_d, R_d, "diff")]):
+    axes[row, 0].imshow(db(a[:, i0]), cmap="gray", vmin=-40, extent=ext)
+    axes[row, 0].set_title(f"ours, {name} {k}, y = 0")
+    axes[row, 1].imshow(db(b[:, i0]), cmap="gray", vmin=-40, extent=ext)
+    axes[row, 1].set_title(f"mach, {name} {k}, y = 0")
+    axes[row, 0].set_ylabel("z (mm)")
+axes[0, 2].imshow(db(vol[:, 0]), cmap="gray", vmin=-40, extent=ext)
+axes[0, 2].set_title(f"ours, frame {k}, y = {gy_img[0] * 1e3:+.1f} mm (edge plane)")
+m = (np.abs(vol_d[:, i0]) > 0) & (np.abs(R_d[:, i0]) > 0)
+im = axes[1, 2].imshow(np.log10(np.where(m, np.abs(R_d[:, i0]) / np.maximum(np.abs(vol_d[:, i0]), 1e-9), np.nan)), extent=ext)
+axes[1, 2].set_title("log10 |mach diff / ours|  (smooth = their tgc)")
+plt.colorbar(im, ax=axes[1, 2])
 plt.show()
