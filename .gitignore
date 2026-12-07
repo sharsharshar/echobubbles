@@ -1,3 +1,5 @@
 sample_ultratrace.h5
 reference_slice.h5
+reference_y0_acq*.h5
+*.part
 __pycache__/

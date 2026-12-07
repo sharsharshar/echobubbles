@@ -1,6 +1,7 @@
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy.signal import butter, lfilter, lfilter_zi
 
 f = h5py.File("sample_ultratrace.h5", "r")
 cfg = dict(f["config"].attrs)
@@ -131,6 +132,37 @@ def remove_clutter(block, lag):
     return block[lag:] - block[:-lag]
 
 
+# D6: causal clutter filter
+# filtering each pixel along frames doesn't work. scored by tracks against their batch svd (3 acqs, y = 0):
+#   lag-1 diff     tracks tissue, finds ~1% of svd's track points
+#   highpass 50hz  only the fast bubbles, finds ~24% (lower cutoffs let tissue back in)
+# their svd keeps signal down to ~10-20 hz and tells tissue apart by its pattern across the image instead
+# so: same svd, on a sliding window of past frames
+
+def highpass(block, fc=50.0, order=4, fr=cfg["frame_rate_hz"]):
+    # (F, ...) -> (F, ...), causal iir along frames, kept for comparison
+    # state starts as if the first frame had been there forever, so no startup transient
+    b, a = butter(order, fc / (fr / 2), btype="high")
+    zi = lfilter_zi(b, a).reshape(-1, *[1] * (block.ndim - 1)) * block[0]
+    return lfilter(b, a, block, axis=0, zi=zi)[0]
+
+def sliding_svd(block, n=64, c=13, min_hist=24):
+    # (F, ...) -> (F, ...), frame k only uses frames k-n+1..k, first min_hist-1 frames come out 0
+    # removes the c strongest components of the window (tissue) and keeps the newest frame
+    # the newest frame's output is a weighted sum of the n frames in the window (weights from an
+    # n x n eigendecomposition), so per frame it costs ~2n passes over the data
+    # c ~ 20% of the window, only lightly tuned. the window has to include the current frame:
+    # subtracting patterns learned from past frames only left mostly tissue
+    M = block.reshape(len(block), -1).astype(np.complex128)
+    out = np.zeros_like(M)
+    for k in range(min_hist - 1, len(M)):
+        w = M[max(0, k - n + 1):k + 1]
+        ev, u = np.linalg.eigh(w @ w.conj().T)
+        keep = u[:, np.argsort(ev)[::-1][max(1, round(c * len(w) / n)):]]
+        out[k] = (keep[-1] @ keep.conj().T) @ w
+    return out.reshape(block.shape).astype(np.complex64)
+
+
 # checks
 
 # compare against mach's output (reference_slice.h5 from fetch_reference.py, frames 99-101)
@@ -184,3 +216,70 @@ im = axes[1, 2].imshow(np.log10(np.where(m, np.abs(R_d[:, i0]) / np.maximum(np.a
 axes[1, 2].set_title("log10 |mach diff / ours|  (smooth = their tgc)")
 plt.colorbar(im, ax=axes[1, 2])
 plt.show()
+
+# D6: clutter filters scored by tracks, against their batch svd
+# y = 0 plane of mach's output for every acq fetched (reference_y0_acq*.h5), their detector + tracker on each
+# power maps were misleading here: highpass matched svd's at 0.99 and still missed most of its tracks
+# batch svd with a different cutoff only finds ~70% of the reference's track points, so that's the ceiling
+from glob import glob
+from scipy.spatial import cKDTree
+from ultratrace_ulm.svd import filtered_magnitude
+from ultratrace_ulm.tracking import compute_zscore_knee, detect_batch, kalman_tracking_3d
+
+fr = cfg["frame_rate_hz"]
+
+def motion_frames(X, before=3, after=8, startup=24):
+    # (F, Z, X) -> (F,) bool, frames where a big part of the image changed at once, padded for ringing
+    D = np.abs(X[1:] - X[:-1])
+    med = np.median(D, axis=0)
+    frac = np.r_[0, (D[:, med > 0] > 4 * med[med > 0]).mean(axis=1)]
+    bad = np.zeros(len(X), bool)
+    for k in np.flatnonzero(frac > 0.02):
+        bad[max(0, k - before):k + after + 1] = True
+    bad[:startup] = True
+    return bad
+
+def find_tracks(mag, bad, x_mm, z_mm):
+    # (F, 1, Z, X) magnitude -> their tracks, detections in mm (x, y, z)
+    dets = detect_batch(mag.astype(np.float32), 2.0, 2, 1.0)
+    knee = compute_zscore_knee(np.concatenate([z for k, (_, _, z) in enumerate(dets) if not bad[k]]))
+    pos = []
+    for k, (p, _, z) in enumerate(dets):
+        p = p[z >= knee] if not bad[k] else p[:0]
+        pos.append(np.stack([x_mm[p[:, 2]], np.zeros(len(p)), z_mm[p[:, 1]]], axis=1))
+    return kalman_tracking_3d(pos, max_distance_mm=(0.4, 0.4, 0.4), max_gap=3, min_track_length=5, max_cost=10)
+
+def near(a, b, r=0.5, dt=3):
+    # fraction of a's track points within ~r mm and ~dt frames of one of b's
+    if not a or not b:
+        return 0.0
+    P = lambda T: np.concatenate([np.c_[t["positions"], t["frames"] * (r / dt)] for t in T])
+    return float((cKDTree(P(b)).query(P(a))[0] <= 1.5 * r).mean())
+
+speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["frames"][-1] - t["frames"][0]) / fr)
+
+filters = {
+    "svd (batch, reference)": lambda X: filtered_magnitude(X, method="adaptive", frame_rate_hz=fr),
+    "svd (batch, cut 30)": lambda X: filtered_magnitude(X, method="fast", n_components=30),
+    "lag-1 diff": lambda X: np.abs(np.concatenate([X[:1] * 0, remove_clutter(X, 1)])),
+    "highpass 50hz": lambda X: np.abs(highpass(X)),
+    "sliding svd": lambda X: np.abs(sliding_svd(X)),
+}
+results = {name: [] for name in filters}
+for path in sorted(glob("reference_y0_acq*.h5")):
+    r0 = h5py.File(path, "r")
+    X = r0["compound_image"][()]  # (F, 1, Z, X)
+    bad = motion_frames(X[:, 0])
+    x_mm, z_mm = r0["grid/x"][0, 0] * 1e3, r0["grid/z"][:, 0, 0] * 1e3
+    tracks = {name: find_tracks(fn(X), bad, x_mm, z_mm) for name, fn in filters.items()}
+    for name, tr in tracks.items():
+        results[name].append((tr, tracks["svd (batch, reference)"]))
+
+print(f"{len(results['lag-1 diff'])} acqs                   tracks  median mm/s  stationary  near svd track  svd track points found")
+for name, rows in results.items():
+    ours = [t for tr, _ in rows for t in tr]
+    sp = np.array([speed(t) for t in ours])
+    n_ours, n_ref = sum(t["length"] for t in ours), sum(t["length"] for _, ref_tr in rows for t in ref_tr)
+    a = sum(near(tr, ref_tr) * sum(t["length"] for t in tr) for tr, ref_tr in rows) / n_ours
+    b = sum(near(ref_tr, tr) * sum(t["length"] for t in ref_tr) for tr, ref_tr in rows) / n_ref
+    print(f"  {name:24s} {len(ours):4d}     {np.median(sp):6.1f}      {np.mean(sp < 1):5.0%}        {a:5.0%}            {b:5.0%}")
