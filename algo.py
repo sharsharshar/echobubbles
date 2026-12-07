@@ -4,6 +4,7 @@ import h5py
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter
+from scipy.optimize import minimize
 from scipy.signal import butter, lfilter, lfilter_zi
 
 f = h5py.File("sample_ultratrace.h5", "r")
@@ -250,6 +251,41 @@ def detect(mag, x, y, z, knee_frames=64, min_peaks=1000, alpha=0.05, min_distanc
     return out
 
 
+# D7.6: coarse to fine
+# beamform + detect on a coarse grid, then go back to the channel data only around each detection
+# ch below is one frame of clutter-filtered channels (A, R, E, S) = apply_weights(iq, W, k), W from the coarse images
+# both stay in the detection's y plane for now
+# the pipeline uses refine_patch: same jitter as arch_fit (~90 um x, ~65 um z, and so is the coarse centroid),
+# fixed-size batch of points, and it lands on the full-grid pipeline's position so results compare directly
+# arch_fit stays as an experiment. might matter in y, where planes are 0.55 mm apart (untested)
+
+def refine_patch(ch, p, x, z, half=4, window=5):
+    # p (3,) mm, x/z full-resolution axes in meters -> (3,) mm
+    # beamform a (2 half + 1)^2 patch of the fine grid around p, centroid around its peak
+    # gives the full-grid pipeline's position (median 2 um apart) from 81 points per detection
+    ix, iz = np.argmin(np.abs(x - p[0] * 1e-3)), np.argmin(np.abs(z - p[2] * 1e-3))
+    xs, zs = x[max(0, ix - half):ix + half + 1], z[max(0, iz - half):iz + half + 1]
+    Z, X = np.meshgrid(zs, xs, indexing="ij")
+    mag = np.abs(das_points(ch, np.stack([X.ravel(), np.full(X.size, p[1] * 1e-3), Z.ravel()], axis=1))).reshape(Z.shape)
+    h = window // 2
+    pz, px = np.unravel_index(np.argmax(mag[h:-h, h:-h]), mag[h:-h, h:-h].shape)
+    w = mag[pz:pz + window, px:px + window]
+    w = w - w.min()
+    cx, cz = (X[pz:pz + window, px:px + window] * w).sum() / w.sum(), (Z[pz:pz + window, px:px + window] * w).sum() / w.sum()
+    return np.array([cx * 1e3, p[1], cz * 1e3])
+
+def arch_fit(ch, p, max_move=0.6):
+    # p (3,) mm -> (3,) mm
+    # not in the pipeline. the original idea: slide the point until its predicted arches line up best with the data,
+    # which is the same as maximizing the das sum at that point. ~30 das points per detection
+    cost = lambda q: -np.abs(das_points(ch, np.array([[q[0], p[1], q[1]]]) * 1e-3)[0])
+    start = p[[0, 2]]
+    fit = minimize(cost, start, method="Nelder-Mead",
+                   options=dict(initial_simplex=start + np.array([[0, 0], [0.15, 0], [0, 0.15]]), xatol=0.005, fatol=np.inf))
+    q = fit.x if np.linalg.norm(fit.x - start) < max_move else start
+    return np.array([q[0], p[1], q[1]])
+
+
 # checks
 
 # compare against mach's output (reference_slice.h5 from fetch_reference.py, frames 99-101)
@@ -384,3 +420,47 @@ for s in [1, 2, 3, 4]:
         n = sum(t["length"] for t in ref_tr)
         n_tracks, found, n_ref = n_tracks + len(tr), found + near(ref_tr, tr) * n, n_ref + n
     print(f"  every {s} px ({0.2 * s:.1f} mm)                {X.shape[2] * X.shape[3]:6d}    {n_tracks:4d}        {found / n_ref:5.0%}")
+
+# D7.6: detect on the 0.4 mm grid, refine each track point from the channel data (acq 0, the one loaded above)
+# no ground truth for position, so two measures:
+#   distance to where the full-grid chain puts the same detection
+#   jitter along tracks: a bubble's path is smooth, so wobble over 3 consecutive frames is localization noise
+r0 = h5py.File("reference_y0_acq0.h5", "r")
+X = r0["compound_image"][()]
+x, y, z = r0["grid/x"][0, 0], r0["grid/y"][0, :, 0], r0["grid/z"][:, 0, 0]
+Xc = X[:, :, ::2, ::2]
+W = svd_weights(Xc)
+mag_c = np.abs(np.stack([apply_weights(Xc, W, k) for k in range(len(Xc))])).astype(np.float32)
+coarse_tracks = find_tracks(detect(mag_c, x[::2], y, z[::2], sigma=0.5, min_distance=1, window=3, min_peaks=250))
+full_dets = detect(np.abs(sliding_svd(X)).astype(np.float32), x, y, z)
+
+methods = ["coarse centroid", "fine patch", "arch fit", "full grid"]
+pos = {m: [np.full((t["length"], 3), np.nan) for t in coarse_tracks] for m in methods}
+for k in sorted({int(k) for t in coarse_tracks for k in t["frames"]}):
+    ch = apply_weights(iq, W, k)  # this frame's filtered channels
+    for ti, t in enumerate(coarse_tracks):
+        for pi in np.flatnonzero(t["frames"] == k):
+            p = t["positions"][pi]
+            pos["coarse centroid"][ti][pi] = p
+            pos["fine patch"][ti][pi] = refine_patch(ch, p, x, z)
+            pos["arch fit"][ti][pi] = arch_fit(ch, p)
+            dist = np.linalg.norm(full_dets[k] - p, axis=1)
+            if len(dist) and dist.min() < 0.4:
+                pos["full grid"][ti][pi] = full_dets[k][dist.argmin()]
+
+def jitter(m):
+    # second difference over 3 consecutive frames is sqrt(6) x the per-point noise, (x, z) in um
+    d2 = []
+    for ti, t in enumerate(coarse_tracks):
+        ok = np.all([np.isfinite(pos[q][ti][:, 0]) for q in methods], axis=0)
+        for i in range(1, t["length"] - 1):
+            if t["frames"][i + 1] - t["frames"][i - 1] == 2 and ok[i - 1:i + 2].all():
+                d2.append(pos[m][ti][i - 1] - 2 * pos[m][ti][i] + pos[m][ti][i + 1])
+    return np.sqrt((np.array(d2)[:, [0, 2]] ** 2).mean(axis=0) / 6) * 1e3
+
+full_pos = np.concatenate(pos["full grid"])
+print(f"\n{len(full_pos)} track points from the 0.4 mm grid   um to full-grid position (median, 90th pct)   jitter x, z (um)")
+for m in methods:
+    dist = np.linalg.norm(np.concatenate(pos[m]) - full_pos, axis=1) * 1e3
+    dist = dist[np.isfinite(dist)]
+    print(f"  {m:18s}                          {np.median(dist):5.0f}  {np.percentile(dist, 90):5.0f}                        {jitter(m)[0]:5.0f} {jitter(m)[1]:5.0f}")
