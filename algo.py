@@ -1,6 +1,9 @@
+from collections import deque
+
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter
 from scipy.signal import butter, lfilter, lfilter_zi
 
 f = h5py.File("sample_ultratrace.h5", "r")
@@ -121,6 +124,25 @@ def beamform_frame(iq_frame, pts, t_tx):
         out += das(iq_frame[a].reshape(-1, n_s), rx, t_tx[a], pts)
     return out
 
+def das_points(iq_frame, pts, f_number=cfg["f_number"]):
+    # (A, R, E, S), (P, 3) -> (P,), all angles compounded
+    # same sum as beamform_frame but for a handful of points anywhere (memory is A x P x N), no grid needed
+    rx = el_pos.reshape(-1, 3)
+    ch = iq_frame.reshape(len(iq_frame), -1, n_s)  # (A, N, S)
+    d = pts[:, None, :] - rx[None]  # (P, N, 3)
+    dist = np.linalg.norm(d, axis=-1) / c  # (P, N) seconds
+    t_tx = (tx_el_delays.reshape(n_ang, 1, -1) + dist[None]).min(axis=2)  # (A, P)
+    tau = t_tx[:, :, None] + dist[None]  # (A, P, N)
+    idx = (tau - t0) * fs
+    i0 = np.floor(idx).astype(int)
+    w = idx - i0
+    ok = (i0 >= 0) & (i0 < n_s - 1)
+    i0 = np.clip(i0, 0, n_s - 2)
+    a_i, n_i = np.arange(n_ang)[:, None, None], np.arange(len(rx))[None, None, :]
+    s = (1 - w) * ch[a_i, n_i, i0] + w * ch[a_i, n_i, i0 + 1]
+    apod = tukey(np.hypot(d[..., 0], d[..., 1]) / (pts[:, 2:3] / (2 * f_number)))  # (P, N)
+    return (np.where(ok, s * np.exp(2j * np.pi * f0 * tau), 0) * apod[None]).sum(axis=(0, 2))
+
 
 # D5: clutter filter on channels, before das
 # das is linear and differencing only touches frames, so das(diff) == diff(das)
@@ -134,8 +156,9 @@ def remove_clutter(block, lag):
 
 # D6: causal clutter filter
 # filtering each pixel along frames doesn't work. scored by tracks against their batch svd (3 acqs, y = 0):
-#   lag-1 diff     tracks tissue, finds ~1% of svd's track points
-#   highpass 50hz  only the fast bubbles, finds ~24% (lower cutoffs let tissue back in)
+#   lag-1 diff     tracks tissue, finds ~3% of svd's track points
+#   highpass 50hz  only the fast bubbles, finds ~37% (lower cutoffs let tissue back in)
+#   sliding svd    finds ~70%, their own svd with a different cutoff finds ~76%
 # their svd keeps signal down to ~10-20 hz and tells tissue apart by its pattern across the image instead
 # so: same svd, on a sliding window of past frames
 
@@ -146,21 +169,85 @@ def highpass(block, fc=50.0, order=4, fr=cfg["frame_rate_hz"]):
     zi = lfilter_zi(b, a).reshape(-1, *[1] * (block.ndim - 1)) * block[0]
     return lfilter(b, a, block, axis=0, zi=zi)[0]
 
-def sliding_svd(block, n=64, c=13, min_hist=24):
-    # (F, ...) -> (F, ...), frame k only uses frames k-n+1..k, first min_hist-1 frames come out 0
-    # removes the c strongest components of the window (tissue) and keeps the newest frame
-    # the newest frame's output is a weighted sum of the n frames in the window (weights from an
-    # n x n eigendecomposition), so per frame it costs ~2n passes over the data
+def svd_weights(block, n=64, c=13, min_hist=24):
+    # (F, ...) -> (F, n), filtered frame k = sum over j of weights[k, j] * frame k-n+1+j
+    # frame k only uses frames k-n+1..k, first min_hist-1 rows are 0
+    # removes the c strongest components of the window (tissue) and keeps the newest frame,
+    # which works out to a weighted sum of the window's frames (weights from an n x n eigendecomposition)
     # c ~ 20% of the window, only lightly tuned. the window has to include the current frame:
     # subtracting patterns learned from past frames only left mostly tissue
     M = block.reshape(len(block), -1).astype(np.complex128)
-    out = np.zeros_like(M)
+    W = np.zeros((len(M), n), dtype=np.complex128)
     for k in range(min_hist - 1, len(M)):
         w = M[max(0, k - n + 1):k + 1]
         ev, u = np.linalg.eigh(w @ w.conj().T)
         keep = u[:, np.argsort(ev)[::-1][max(1, round(c * len(w) / n)):]]
-        out[k] = (keep[-1] @ keep.conj().T) @ w
-    return out.reshape(block.shape).astype(np.complex64)
+        W[k, n - len(w):] = keep[-1] @ keep.conj().T
+    return W
+
+def apply_weights(block, W, k):
+    # filtered frame k of anything recorded on the same frames: the images the weights came from,
+    # or the channel data, since das is linear (das of filtered channels == filtered image)
+    lo = max(0, k - W.shape[1] + 1)
+    return np.tensordot(W[k, W.shape[1] - (k + 1 - lo):], block[lo:k + 1], axes=1)
+
+def sliding_svd(block, n=64, c=13, min_hist=24):
+    # (F, ...) -> (F, ...), per frame it costs ~2n passes over the data (weights, then the sum)
+    W = svd_weights(block, n, c, min_hist)
+    return np.stack([apply_weights(block, W, k) for k in range(len(block))]).astype(np.complex64)
+
+
+# D7: detection
+# their detector (smooth, z-score, local maxima, keep the ones above the knee, centroid)
+# minus the two parts that need the whole acquisition:
+#   background mean/std over all frames  -> running averages
+#   knee over every frame's peaks        -> knee over the last 64 frames' peaks
+
+def knee(zs):
+    # sorted z-scores are a few strong peaks then a long flat bulk of noise, this is where it bends
+    # same rule as microbubbles compute_zscore_knee: max 2nd derivative, skipping the top 5%
+    zs = np.sort(zs)[::-1]
+    n = len(zs)
+    bend = np.gradient(np.gradient(gaussian_filter1d(zs, sigma=max(1, n // 100))))
+    return zs[n // 20 + int(np.argmax(bend[n // 20:]))]
+
+def localize(frame, peaks, x, y, z, window=5):
+    # frame (Y, Z, X) magnitude, peaks (N, 3) indices (y, z, x), axes in meters -> (N, 3) mm (x, y, z)
+    # brightness-weighted centroid in a small box around each peak, gives positions finer than the grid
+    h = window // 2
+    out = np.empty((len(peaks), 3))
+    for i, peak in enumerate(peaks):
+        box = tuple(slice(max(0, p - h), p + h + 1) for p in peak)
+        w = frame[box] - frame[box].min()
+        idx = np.meshgrid(*[np.arange(s.start, s.start + n) for s, n in zip(box, w.shape)], indexing="ij")
+        cy, cz, cx = [(g * w).sum() / w.sum() if w.sum() > 0 else p for g, p in zip(idx, peak)]
+        out[i] = [np.interp(c, np.arange(len(ax)), ax) for c, ax in [(cx, x), (cy, y), (cz, z)]]
+    return out * 1e3
+
+def detect(mag, x, y, z, knee_frames=64, min_peaks=1000, alpha=0.05, min_distance=2, sigma=1.0, window=5):
+    # mag (F, Y, Z, X) filtered magnitude -> list of (N, 3) positions in mm (x, y, z), one per frame
+    # frame k only uses frames <= k
+    # sigma, min_distance and window are in pixels, so they need shrinking on a coarser grid
+    m1 = m2 = None  # running mean and mean square per y plane
+    recent = deque(maxlen=knee_frames)
+    out = []
+    for frame in mag:
+        sm = gaussian_filter(frame, sigma=(0, sigma, sigma))
+        valid = sm > 0
+        if not valid.any():  # filter still starting up
+            out.append(np.empty((0, 3)))
+            continue
+        n = np.maximum(valid.sum(axis=(1, 2)), 1)
+        f1, f2 = sm.sum(axis=(1, 2)) / n, (sm ** 2).sum(axis=(1, 2)) / n
+        m1, m2 = (f1, f2) if m1 is None else ((1 - alpha) * m1 + alpha * f1, (1 - alpha) * m2 + alpha * f2)
+        zs = (sm - m1[:, None, None]) / np.sqrt(np.maximum(m2 - m1 ** 2, 1e-20))[:, None, None]
+        peaks = np.argwhere((zs == maximum_filter(zs, size=2 * min_distance + 1)) & (zs > 2))
+        peak_zs = zs[tuple(peaks.T)]
+        recent.append(peak_zs)
+        pooled = np.concatenate(recent)
+        threshold = knee(pooled) if len(pooled) >= min_peaks else np.inf
+        out.append(localize(frame, peaks[peak_zs >= threshold], x, y, z, window))
+    return out
 
 
 # checks
@@ -217,37 +304,28 @@ axes[1, 2].set_title("log10 |mach diff / ours|  (smooth = their tgc)")
 plt.colorbar(im, ax=axes[1, 2])
 plt.show()
 
-# D6: clutter filters scored by tracks, against their batch svd
-# y = 0 plane of mach's output for every acq fetched (reference_y0_acq*.h5), their detector + tracker on each
+# D6/D7: clutter filters and the detector, scored by tracks against their pipeline
+# y = 0 plane of mach's output for every acq fetched (reference_y0_acq*.h5), their tracker on everything
+# every frame counts, motion included
 # power maps were misleading here: highpass matched svd's at 0.99 and still missed most of its tracks
-# batch svd with a different cutoff only finds ~70% of the reference's track points, so that's the ceiling
+# their svd with a different cutoff doesn't find all of the reference's track points either, that row is the ceiling
 from glob import glob
 from scipy.spatial import cKDTree
 from ultratrace_ulm.svd import filtered_magnitude
 from ultratrace_ulm.tracking import compute_zscore_knee, detect_batch, kalman_tracking_3d
 
 fr = cfg["frame_rate_hz"]
+startup = 24  # sliding_svd has no output before this, so nobody gets these frames
 
-def motion_frames(X, before=3, after=8, startup=24):
-    # (F, Z, X) -> (F,) bool, frames where a big part of the image changed at once, padded for ringing
-    D = np.abs(X[1:] - X[:-1])
-    med = np.median(D, axis=0)
-    frac = np.r_[0, (D[:, med > 0] > 4 * med[med > 0]).mean(axis=1)]
-    bad = np.zeros(len(X), bool)
-    for k in np.flatnonzero(frac > 0.02):
-        bad[max(0, k - before):k + after + 1] = True
-    bad[:startup] = True
-    return bad
+def their_detect(mag, x, y, z):
+    # their detector: background stats and knee over the whole acquisition (not causal)
+    peaks = detect_batch(mag, 2.0, 2, 1.0)
+    threshold = compute_zscore_knee(np.concatenate([zs for _, _, zs in peaks]))
+    return [localize(mag[k], p[zs >= threshold], x, y, z) for k, (p, _, zs) in enumerate(peaks)]
 
-def find_tracks(mag, bad, x_mm, z_mm):
-    # (F, 1, Z, X) magnitude -> their tracks, detections in mm (x, y, z)
-    dets = detect_batch(mag.astype(np.float32), 2.0, 2, 1.0)
-    knee = compute_zscore_knee(np.concatenate([z for k, (_, _, z) in enumerate(dets) if not bad[k]]))
-    pos = []
-    for k, (p, _, z) in enumerate(dets):
-        p = p[z >= knee] if not bad[k] else p[:0]
-        pos.append(np.stack([x_mm[p[:, 2]], np.zeros(len(p)), z_mm[p[:, 1]]], axis=1))
-    return kalman_tracking_3d(pos, max_distance_mm=(0.4, 0.4, 0.4), max_gap=3, min_track_length=5, max_cost=10)
+def find_tracks(dets):
+    dets = [d if k >= startup else d[:0] for k, d in enumerate(dets)]
+    return kalman_tracking_3d(dets, max_distance_mm=(0.4, 0.4, 0.4), max_gap=3, min_track_length=5, max_cost=10)
 
 def near(a, b, r=0.5, dt=3):
     # fraction of a's track points within ~r mm and ~dt frames of one of b's
@@ -259,27 +337,50 @@ def near(a, b, r=0.5, dt=3):
 speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["frames"][-1] - t["frames"][0]) / fr)
 
 filters = {
-    "svd (batch, reference)": lambda X: filtered_magnitude(X, method="adaptive", frame_rate_hz=fr),
-    "svd (batch, cut 30)": lambda X: filtered_magnitude(X, method="fast", n_components=30),
+    "batch svd": lambda X: filtered_magnitude(X, method="adaptive", frame_rate_hz=fr),
+    "batch svd, cut 30": lambda X: filtered_magnitude(X, method="fast", n_components=30),
     "lag-1 diff": lambda X: np.abs(np.concatenate([X[:1] * 0, remove_clutter(X, 1)])),
     "highpass 50hz": lambda X: np.abs(highpass(X)),
     "sliding svd": lambda X: np.abs(sliding_svd(X)),
 }
-results = {name: [] for name in filters}
-for path in sorted(glob("reference_y0_acq*.h5")):
+runs = [  # first one is the reference
+    ("batch svd", their_detect), ("batch svd, cut 30", their_detect), ("lag-1 diff", their_detect),
+    ("highpass 50hz", their_detect), ("sliding svd", their_detect), ("sliding svd", detect),
+]
+label = lambda f, d: f"{f} + {'their detector' if d is their_detect else 'detect (all causal)'}"
+results = {label(*run): [] for run in runs}
+paths = sorted(glob("reference_y0_acq*.h5"))
+for path in paths:
     r0 = h5py.File(path, "r")
     X = r0["compound_image"][()]  # (F, 1, Z, X)
-    bad = motion_frames(X[:, 0])
-    x_mm, z_mm = r0["grid/x"][0, 0] * 1e3, r0["grid/z"][:, 0, 0] * 1e3
-    tracks = {name: find_tracks(fn(X), bad, x_mm, z_mm) for name, fn in filters.items()}
+    x, y, z = r0["grid/x"][0, 0], r0["grid/y"][0, :, 0], r0["grid/z"][:, 0, 0]
+    mags = {name: fn(X).astype(np.float32) for name, fn in filters.items()}
+    tracks = {label(f, d): find_tracks(d(mags[f], x, y, z)) for f, d in runs}
     for name, tr in tracks.items():
-        results[name].append((tr, tracks["svd (batch, reference)"]))
+        results[name].append((tr, tracks[label(*runs[0])]))
 
-print(f"{len(results['lag-1 diff'])} acqs                   tracks  median mm/s  stationary  near svd track  svd track points found")
+print(f"{len(paths)} acqs{'':36s}tracks  median mm/s  stationary  near ref track  ref track points found")
 for name, rows in results.items():
     ours = [t for tr, _ in rows for t in tr]
     sp = np.array([speed(t) for t in ours])
     n_ours, n_ref = sum(t["length"] for t in ours), sum(t["length"] for _, ref_tr in rows for t in ref_tr)
-    a = sum(near(tr, ref_tr) * sum(t["length"] for t in tr) for tr, ref_tr in rows) / n_ours
+    a = sum(near(tr, ref_tr) * sum(t["length"] for t in tr) for tr, ref_tr in rows) / max(n_ours, 1)
     b = sum(near(ref_tr, tr) * sum(t["length"] for t in ref_tr) for tr, ref_tr in rows) / n_ref
-    print(f"  {name:24s} {len(ours):4d}     {np.median(sp):6.1f}      {np.mean(sp < 1):5.0%}        {a:5.0%}            {b:5.0%}")
+    print(f"  {name:38s} {len(ours):4d}     {np.median(sp):6.1f}      {np.mean(sp < 1):5.0%}        {a:5.0%}            {b:5.0%}")
+
+# D7.5: how coarse can the grid be
+# das works out each pixel on its own, so beamforming a coarser grid == keeping every s-th pixel of these images
+# detector sizes are in pixels and have to shrink with the grid (unscaled, every 2nd pixel drops to ~53%)
+print("\ncausal chain on coarser x/z grids    pixels  tracks  ref track points found")
+for s in [1, 2, 3, 4]:
+    params = dict(sigma=1 / s, min_distance=max(1, round(2 / s)), window=5 if s == 1 else 3, min_peaks=max(200, 1000 // s ** 2))
+    n_tracks = found = n_ref = 0
+    for path in paths:
+        r0 = h5py.File(path, "r")
+        X = r0["compound_image"][()][:, :, ::s, ::s]
+        x, y, z = r0["grid/x"][0, 0, ::s], r0["grid/y"][0, :, 0], r0["grid/z"][::s, 0, 0]
+        tr = find_tracks(detect(np.abs(sliding_svd(X)).astype(np.float32), x, y, z, **params))
+        ref_tr = results[label(*runs[0])][paths.index(path)][0]
+        n = sum(t["length"] for t in ref_tr)
+        n_tracks, found, n_ref = n_tracks + len(tr), found + near(ref_tr, tr) * n, n_ref + n
+    print(f"  every {s} px ({0.2 * s:.1f} mm)                {X.shape[2] * X.shape[3]:6d}    {n_tracks:4d}        {found / n_ref:5.0%}")
