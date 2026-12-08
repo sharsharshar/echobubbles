@@ -62,7 +62,6 @@ iq = preprocess(iq_raw, cfg)
 
 def build_grid(planes=None):
     # same grid as microbubbles build_grid, points in (z, y, x) order -> pts (P, 3), axes x, y, z
-    # spacing lambda/2 * coarseness, x spans twice the array (large_fov), y spans the rows' height
     # planes picks a subset of the y planes (all 25 is ~1M points)
     lam_half = c / (2 * f0)
     fov = 4 if cfg["xlarge_fov"] else 2 if cfg["large_fov"] else 1
@@ -79,15 +78,14 @@ def build_grid(planes=None):
     return pts, x, y, z
 
 def tx_arrival(pts, el_pos, delays):
-    # (P, 3), (N, 3), (N,) -> (P,)
-    # first moment any element's pulse reaches each point, works for any wave shape
+    # (P, 3), (N, 3), (N,) -> (P,), first moment any element's pulse reaches each point
     t = np.full(len(pts), np.inf)
     for n in range(len(el_pos)):  # one element at a time keeps memory at (P,)
         t = np.minimum(t, delays[n] + np.linalg.norm(pts - el_pos[n], axis=1) / c)
     return t
 
 def tx_arrivals(pts):
-    # (P, 3) -> (A, P), geometry only, same for every frame so compute once per grid
+    # (P, 3) -> (A, P), once per grid
     rx = el_pos.reshape(-1, 3)
     return np.stack([tx_arrival(pts, rx, tx_el_delays[a].ravel()) for a in range(n_ang)])
 
@@ -111,7 +109,7 @@ def das(ch, rx_pos, t_tx, pts, f_number=cfg["f_number"]):
         w = idx - i0
         ok = (i0 >= 0) & (i0 < n_s - 1)  # echo lands inside the recording
         i0 = np.clip(i0, 0, n_s - 2)
-        s = (1 - w) * ch[n, i0] + w * ch[n, i0 + 1]  # linear interp between samples
+        s = (1 - w) * ch[n, i0] + w * ch[n, i0 + 1]
         # apodization: only elements within the f-number aperture count, tapered at the edge
         r = np.hypot(d[:, 0], d[:, 1]) / (pts[:, 2] / (2 * f_number))
         out += np.where(ok, tukey(r) * s * np.exp(2j * np.pi * f0 * tau), 0)  # iq phase correction
@@ -127,7 +125,7 @@ def beamform_frame(iq_frame, pts, t_tx):
 
 def das_points(iq_frame, pts, f_number=cfg["f_number"]):
     # (A, R, E, S), (P, 3) -> (P,), all angles compounded
-    # same sum as beamform_frame but for a handful of points anywhere (memory is A x P x N), no grid needed
+    # same sum as beamform_frame for a handful of points anywhere, memory is A x P x N
     rx = el_pos.reshape(-1, 3)
     ch = iq_frame.reshape(len(iq_frame), -1, n_s)  # (A, N, S)
     d = pts[:, None, :] - rx[None]  # (P, N, 3)
@@ -173,8 +171,7 @@ def highpass(block, fc=50.0, order=4, fr=cfg["frame_rate_hz"]):
 def svd_weights(block, n=64, c=13, min_hist=24):
     # (F, ...) -> (F, n), filtered frame k = sum over j of weights[k, j] * frame k-n+1+j
     # frame k only uses frames k-n+1..k, first min_hist-1 rows are 0
-    # removes the c strongest components of the window (tissue) and keeps the newest frame,
-    # which works out to a weighted sum of the window's frames (weights from an n x n eigendecomposition)
+    # removes the c strongest components of the window (tissue) and keeps the newest frame
     # c ~ 20% of the window, only lightly tuned. the window has to include the current frame:
     # subtracting patterns learned from past frames only left mostly tissue
     M = block.reshape(len(block), -1).astype(np.complex128)
@@ -214,7 +211,7 @@ def knee(zs):
 
 def localize(frame, peaks, x, y, z, window=5):
     # frame (Y, Z, X) magnitude, peaks (N, 3) indices (y, z, x), axes in meters -> (N, 3) mm (x, y, z)
-    # brightness-weighted centroid in a small box around each peak, gives positions finer than the grid
+    # brightness-weighted centroid in a small box around each peak
     h = window // 2
     out = np.empty((len(peaks), 3))
     for i, peak in enumerate(peaks):
@@ -254,9 +251,10 @@ def detect(mag, x, y, z, knee_frames=64, min_peaks=1000, alpha=0.05, min_distanc
 # D7.6: coarse to fine
 # beamform + detect on a coarse grid, then go back to the channel data only around each detection
 # ch below is one frame of clutter-filtered channels (A, R, E, S) = apply_weights(iq, W, k), W from the coarse images
-# both stay in the detection's y plane for now
-# the pipeline uses refine_patch: same jitter as arch_fit (~90 um x, ~65 um z, and so is the coarse centroid),
-# fixed-size batch of points, and it lands on the full-grid pipeline's position so results compare directly
+# both stay in the detection's y plane
+# neither is on by default in the pipeline. refine_patch is Pipeline(refine=True): it lands on the full-grid
+# pipeline's position, but has the same jitter as the coarse centroid and arch_fit (~90 um x, ~65 um z)
+# and costs ~3 ms a frame
 # arch_fit stays as an experiment. might matter in y, where planes are 0.55 mm apart (untested)
 
 def refine_patch(ch, p, x, z, half=4, window=5):

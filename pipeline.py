@@ -1,79 +1,96 @@
-# D14: the whole thing, one frame at a time, on the gpu
-# raw frame in -> bubble positions out, only ever using frames already seen
-#   preprocess -> beamform coarse grid -> svd clutter filter (last 64 frames) -> detect
-# refine=True adds a fine patch per detection. off by default: it costs ~3 ms a frame, moves positions onto
-# where the full-grid pipeline puts them (median 60-80 um), and doesn't change jitter or which bubbles are found
-# tracking isn't in here yet, their tracker still wants every frame at once
+# D14: one frame at a time on the gpu, only using frames already seen
+#   preprocess -> beamform coarse grid -> svd clutter filter (last 64 frames) -> detect -> positions
+# no tracking in here: their tracker is run over all the frames afterwards (vs_reference.py)
 
 import time
 from collections import deque
 
 import scipy.linalg
-from cupyx.scipy.ndimage import gaussian_filter as gaussian_filter_gpu
-from cupyx.scipy.ndimage import maximum_filter as maximum_filter_gpu
 
 from gpu import *
-from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_triton, gram_row_triton, peaks_triton, rx_xy,
-                     smooth_stats_triton)
+from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_triton, filtered_magnitude_triton, gram_row_triton,
+                     peak_list_triton, plane_stats_triton, rx_xy, smooth_partial_triton)
+
+
+def as_int16(raw):
+    # complex64 (A, R, E, S) -> int16 (A, R, E, S, 2). samples are whole numbers, half as much to upload
+    return np.ascontiguousarray(raw.view(np.float32).reshape(*raw.shape, 2).astype(np.int16))
 
 
 def knee_gpu(zs):
-    # algo.knee on the gpu, same thresholds
-    # the gaussian smoothing is done with a fixed-size fft instead of cupyx's gaussian_filter1d:
-    # cupyx compiles a new gpu kernel for every filter length (600-900 ms each), and the length here
-    # is 1% of the pool size, which changes nearly every frame
-    zs = cp.sort(zs.astype(cp.float64))[::-1]
-    n = len(zs)
+    # algo.knee, same thresholds. smoothing by fft of a fixed size: cupyx's gaussian_filter1d
+    # compiles a new kernel for every filter length, and the length changes nearly every frame
+    rising = cp.sort(zs if zs.dtype == cp.float64 else zs.astype(cp.float64))
+    n = len(rising)
     sigma = max(1, n // 100)
-    r = int(4.0 * sigma + 0.5)  # scipy's default filter radius
+    r = int(4.0 * sigma + 0.5)  # scipy's filter radius
     size = next(s for s in FFT_SIZES if s >= n + 2 * r)
-    if (sigma, size) not in WTS_FFT:  # the filter's transform only depends on these two, and they repeat
+    if (sigma, size) not in WTS_FFT:
         if len(WTS_FFT) > 200:
             WTS_FFT.clear()
         t = cp.arange(-r, r + 1, dtype=cp.float64)
         wts = cp.exp(-0.5 * (t / sigma) ** 2)
         WTS_FFT[sigma, size] = cp.fft.rfft(wts / wts.sum(), size)
-    padded = cp.concatenate([zs[:r][::-1], zs, zs[-r:][::-1]])  # mirrored ends, scipy's default
-    smooth = cp.fft.irfft(cp.fft.rfft(padded, size) * WTS_FFT[sigma, size], size)[2 * r:2 * r + n]
-    bend = cp.gradient(cp.gradient(smooth))
-    return float(zs[n // 20 + int(cp.argmax(bend[n // 20:]))])
+    if size not in PADDED:
+        PADDED[size] = cp.empty(size, dtype=cp.float64)
+    padded = mirror_padded(rising, n, r, PADDED[size])
+    smooth = cp.fft.irfft(cp.fft.rfft(padded) * WTS_FFT[sigma, size], size)[2 * r:2 * r + n]
+    bend = second_gradient(smooth, n, size=n)
+    return rising[n - 1 - n // 20 - cp.argmax(bend[n // 20:])]  # 0-d gpu array
 
 
-FFT_SIZES = sorted(m << k for k in range(15, 24) for m in (2, 3))  # 65536, 98304, 131072, ...: a short list, quick to transform
-WTS_FFT = {}
+FFT_SIZES = sorted(m << k for k in range(15, 24) for m in (2, 3))
+WTS_FFT, PADDED = {}, {}
+
+# sorted values largest first, r mirrored values each side (scipy's edge mode), zeros after
+mirror_padded = cp.ElementwiseKernel(
+    "raw float64 rising, int64 n, int64 r", "float64 out",
+    """
+    long long j = i - r;
+    if (j < 0) j = -j - 1;
+    if (i >= n + 2 * r) out = 0;
+    else out = rising[n - 1 - (j >= n ? 2 * n - 1 - j : j)];
+    """, "mirror_padded")
+
+# cp.gradient(cp.gradient(f)) in one call
+second_gradient = cp.ElementwiseKernel(
+    "raw float64 f, int64 n", "float64 out",
+    """
+    #define G(j) ((j) == 0 ? f[1] - f[0] : ((j) == n - 1 ? f[n - 1] - f[n - 2] : (f[(j) + 1] - f[(j) - 1]) * 0.5))
+    out = i == 0 ? G(1) - G(0) : (i == n - 1 ? G(n - 1) - G(n - 2) : (G(i + 1) - G(i - 1)) * 0.5);
+    """, "second_gradient")
 
 
-# every 2nd of the 25 y planes. against their pipeline on 4 acquisitions this finds 62% of their track points
-# (all 25: 64%) for about 2/3 of the time per frame. y positions move by a median 0.15 mm, y jitter is unchanged
+# every 2nd of the 25 y planes, see reduced_pipeline.md
 PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
 
 
 class Pipeline:
-    def __init__(self, planes=PLANES, n=64, c=13, min_hist=24, block=128, refine=False, profile=False,
-                 knee_frames=64, min_peaks=250, alpha=0.05, step=2, offset=0, elem_step=1, angles=None, exact_gram=True,
-                 cupy_detect=False, delay=0):
-        # ways to do less work, each one changes the result (see reductions.py):
-        #   planes     which of the 25 y planes to image, None for all of them
-        #   step       coarse grid = every step-th fine point in z and x, starting at offset
-        #   elem_step  receive on every elem_step-th element along x
-        #   angles     which transmit angles to use (2 or 4 of them)
+    def __init__(self, planes=PLANES, n=64, c=13, min_hist=24, block=64, warps=1, refine=False, profile=False,
+                 knee_frames=64, min_peaks=250, alpha=0.05, step=2, offset=0, elem_step=1, angles=None, exact_gram=False,
+                 delay=0):
+        # planes      which y planes to image, None for all 25
+        # step        coarse grid = every step-th fine point in z and x, starting at offset
+        # elem_step   receive on every elem_step-th element along x
+        # angles      which transmit angles to use (2 or 4)
+        # refine      fine patch around each detection, moves x/z onto the full-grid position
+        # exact_gram  svd matrix products all in float64 (slower, see gram_row_kernel)
+        # delay       clean the frame `delay` back from the newest, step() then returns frame self.frame_out
         self.n, self.c, self.min_hist, self.block, self.refine, self.profile = n, c, min_hist, block, refine, profile
+        self.warps = warps
         self.knee_frames, self.min_peaks, self.alpha = knee_frames, min_peaks, alpha
-        self.step_xz, self.offset, self.elem_step, self.exact_gram, self.cupy_detect = step, offset, elem_step, exact_gram, cupy_detect
-        # delay: clean the frame `delay` back from the newest instead of the newest itself, so the filter has
-        # frames on both sides of it. step(k) then returns the detections of frame k - delay (self.frame_out)
+        self.step_xz, self.offset, self.elem_step, self.exact_gram = step, offset, elem_step, exact_gram
         self.delay, self.frame_out = delay, -1
         self.angles = list(range(n_ang)) if angles is None else list(angles)
         e = cp.arange(0, n_el, elem_step)
         self.geom = (cp.ascontiguousarray(rx_xy.reshape(n_rows, n_el, 2)[:, e].reshape(-1, 2)), n_rows, len(e), X_FIRST, PITCH_X * elem_step)
 
-        # grids. fine = their 0.2 mm grid, coarse = every 2nd point of it in z and x
+        # fine = their 0.2 mm grid in (z, y, x) order
         pts, self.x, self.y, self.z = build_grid(None if planes is None else list(planes))
         self.nz, self.ny, self.nx = len(self.z), len(self.y), len(self.x)
         self.fine_pts = cp.asarray(pts, dtype=cp.float32)   # (Z * Y * X, 3)
-        self.fine_ttx = tx_arrivals_gpu(self.fine_pts)      # (A, Z * Y * X), once, looked up by index for patches
-        # coarse points are kept in (z, x, y) order, not the fine grid's (z, y, x): neighbours in memory are then
-        # neighbours in x, which is what lets the beamforming kernel skip element columns per block
+        self.fine_ttx = tx_arrivals_gpu(self.fine_pts)      # (A, Z * Y * X)
+        # coarse points in (z, x, y) order so a block of them is narrow in x (das_kernel_fast's column skipping)
         self.zc, self.xc = self.z[offset::step], self.x[offset::step]
         zi, xi, yi = np.meshgrid(np.arange(offset, self.nz, step), np.arange(offset, self.nx, step), np.arange(self.ny), indexing="ij")
         self.coarse_shape = zi.shape                         # (Zc, Xc, Y)
@@ -81,20 +98,20 @@ class Pipeline:
         self.coarse_pts = cp.ascontiguousarray(self.fine_pts[idx])
         self.coarse_ttx = cp.ascontiguousarray(self.fine_ttx[self.angles][:, idx])
 
-        # the last n frames, written round-robin: slot = frame number % n
+        # last n frames, slot = frame number % n
         self.img_hist = cp.zeros((n, len(idx)), dtype=cp.complex64)
-        if refine:  # channel history is only needed for the fine patches
+        if refine:
             self.ch_hist = cp.zeros((n, n_ang, n_rows, n_el, n_s), dtype=cp.complex64)
-        self.gram = np.zeros((n, n), dtype=np.complex128)    # frame-against-frame products, small, lives on the cpu
+        self.gram = np.zeros((n, n), dtype=np.complex128)
         self.count = 0
 
-        # detector. its sizes are in fine-grid pixels (sigma 1, min distance 2), scaled down for the coarse grid
+        # detector sizes are in fine-grid pixels (sigma 1, min distance 2), scaled to the coarse grid
         sigma, self.min_distance = 1 / step, max(1, round(2 / step))
-        taps = np.arange(-int(4 * sigma + 0.5), int(4 * sigma + 0.5) + 1)  # scipy's gaussian_filter weights
+        taps = np.arange(-int(4 * sigma + 0.5), int(4 * sigma + 0.5) + 1)
         wts = np.exp(-0.5 * (taps / sigma) ** 2)
         self.smooth_wts = cp.asarray(wts / wts.sum())
-        self.m1 = self.m2 = None
-        self.recent = deque(maxlen=knee_frames)
+        self.pool, self.pool_sizes = None, deque()
+        self.sm, self.first = None, True
         self.times = {}
 
     def tick(self, name):
@@ -105,9 +122,7 @@ class Pipeline:
             self.clock = now
 
     def weights(self, m, slot):
-        # same filter as algo.svd_weights: drop the c strongest components of the window, keep the newest frame
-        # only the strongest c eigenvectors are needed: weights = (identity - top top^H)[slot]
-        # asking for just those c is ~6x quicker than the full decomposition (0.3 ms vs 1.7 ms)
+        # algo.svd_weights for one frame: (identity - top top^H)[slot], top = the c strongest eigenvectors
         c = max(1, round(self.c * m / self.n))
         _, top = scipy.linalg.eigh(self.gram[:m, :m], subset_by_index=[m - c, m - 1])
         w = -top[slot] @ top.conj().T
@@ -116,44 +131,31 @@ class Pipeline:
 
     def detect(self, mag):
         # algo.detect for one frame. mag (Y, Zc, Xc) gpu -> peak indices (N, 3) numpy, as (y, z, x)
-        # smoothing and the peak test are triton kernels, the per-plane running averages are a few numbers on the cpu
-        sm, stats = smooth_stats_triton(mag, self.smooth_wts)
-        n_valid = np.maximum(stats[:, 2], 1)
-        f1, f2 = stats[:, 0] / n_valid, stats[:, 1] / n_valid
-        a = self.alpha
-        self.m1, self.m2 = (f1, f2) if self.m1 is None else ((1 - a) * self.m1 + a * f1, (1 - a) * self.m2 + a * f2)
-        std = np.sqrt(np.maximum(self.m2 - self.m1 ** 2, 1e-20))
-        z_at_peaks = peaks_triton(sm, cp.asarray(self.m1), cp.asarray(1 / std), self.min_distance)
-        flat = cp.flatnonzero(z_at_peaks)
-        peak_zs = z_at_peaks[flat]
-        self.recent.append(peak_zs)
-        pooled = cp.concatenate(list(self.recent))
-        if len(pooled) < self.min_peaks:
+        if self.sm is None:
+            self.sm = cp.empty_like(mag)
+            self.partial = cp.empty((mag.shape[0], -(-mag.shape[1] * mag.shape[2] // 1024), 3), dtype=cp.float64)
+            self.stats_state, self.plane_stats = cp.zeros((2, mag.shape[0])), cp.empty((2, mag.shape[0]))
+            self.n_peaks = cp.zeros(1, dtype=cp.int32)
+            self.alphas = cp.array([1.0]), cp.array([self.alpha])  # first frame, later frames
+            self.peak_idx, self.peak_z = cp.empty(mag.size, dtype=cp.int32), cp.empty(mag.size, dtype=cp.float64)
+        smooth_partial_triton(mag, self.smooth_wts, self.sm, self.partial)
+        plane_stats_triton(self.partial, self.stats_state, self.plane_stats, self.alphas[0 if self.first else 1])
+        self.first = False
+        self.n_peaks[0] = 0
+        peak_list_triton(self.sm, self.plane_stats, self.n_peaks, self.peak_idx, self.peak_z, self.min_distance)
+        n = int(self.n_peaks[0])
+        flat, peak_zs = self.peak_idx[:n], self.peak_z[:n]
+        # pool = the last knee_frames frames' peaks
+        drop = self.pool_sizes.popleft() if len(self.pool_sizes) == self.knee_frames else 0
+        self.pool_sizes.append(n)
+        self.pool = peak_zs.copy() if self.pool is None else cp.concatenate([self.pool[drop:], peak_zs])
+        if len(self.pool) < self.min_peaks:
             return np.empty((0, 3), dtype=np.int64)
-        threshold = knee_gpu(pooled)
-        flat, peak_zs = cp.asnumpy(flat), cp.asnumpy(peak_zs)  # ~1000 values, the rest is quicker on the cpu
-        return np.stack(np.unravel_index(flat[peak_zs >= threshold], mag.shape), axis=1)
-
-    def detect_cupy(self, mag):
-        # the same thing with cupy calls, what detect was before the kernels. kept to check them against
-        sm = gaussian_filter_gpu(mag, sigma=(0, 1 / self.step_xz, 1 / self.step_xz))
-        n_valid = cp.maximum((sm > 0).sum(axis=(1, 2)), 1)
-        f1, f2 = sm.sum(axis=(1, 2)) / n_valid, (sm * sm).sum(axis=(1, 2)) / n_valid
-        a = self.alpha
-        self.m1, self.m2 = (f1, f2) if self.m1 is None else ((1 - a) * self.m1 + a * f1, (1 - a) * self.m2 + a * f2)
-        zs = (sm - self.m1[:, None, None]) / cp.sqrt(cp.maximum(self.m2 - self.m1 ** 2, 1e-20))[:, None, None]
-        is_peak = (zs == maximum_filter_gpu(zs, size=2 * self.min_distance + 1)) & (zs > 2)
-        peaks, peak_zs = cp.argwhere(is_peak), zs[is_peak]
-        self.recent.append(peak_zs)
-        pooled = cp.concatenate(list(self.recent))
-        if len(pooled) < self.min_peaks:
-            return np.empty((0, 3), dtype=np.int64)
-        return cp.asnumpy(peaks[peak_zs >= knee_gpu(pooled)])
+        keep = np.sort(cp.asnumpy(flat[peak_zs >= knee_gpu(self.pool)]))  # the peak list is unordered
+        return np.stack(np.unravel_index(keep, mag.shape), axis=1)
 
     def centroid(self, mag, peaks):
-        # algo.localize with window 3, every peak at once: brightness-weighted centre of the 3x3x3 box
-        # around each peak (smaller at the edges of the grid). -> (N, 3) mm (x, y, z)
-        # the index sums run on the cpu (a few dozen peaks), the gpu only does one gather of the boxes
+        # algo.localize with window 3, all peaks at once -> (N, 3) mm (x, y, z)
         p = peaks
         d = np.arange(-1, 2)
         raw = [p[:, i, None] + d for i in range(3)]                          # y, z, x indices, (N, 3) each
@@ -172,22 +174,21 @@ class Pipeline:
         return out
 
     def refine_patches(self, filt_ch, peaks, half=4, window=5):
-        # algo.refine_patch for every detection at once: beamform a 9x9 patch of the fine grid around each one
-        # (in its own y plane), then centroid around the patch's peak. -> x, z in mm, each (N,)
+        # algo.refine_patch, all detections at once: 9x9 fine patch in each one's y plane -> x, z in mm
         peaks = cp.asarray(peaks)
         iy = peaks[:, 0]
-        iz = cp.clip(self.step_xz * peaks[:, 1] + self.offset, half, self.nz - half - 1)  # coarse index -> fine index
+        iz = cp.clip(self.step_xz * peaks[:, 1] + self.offset, half, self.nz - half - 1)  # coarse -> fine index
         ix = cp.clip(self.step_xz * peaks[:, 2] + self.offset, half, self.nx - half - 1)
         d = cp.arange(-half, half + 1)
         flat = (((iz[:, None, None] + d[None, :, None]) * self.ny + iy[:, None, None]) * self.nx + ix[:, None, None] + d[None, None, :]).ravel()
-        patch = cp.abs(das_triton(filt_ch, self.fine_pts[flat], cp.ascontiguousarray(self.fine_ttx[:, flat]), self.block))
-        patch = cp.asnumpy(patch).reshape(len(peaks), 2 * half + 1, 2 * half + 1)   # (N, z, x), small, finish on the cpu
+        patch = cp.abs(das_triton(filt_ch, self.fine_pts[flat], cp.ascontiguousarray(self.fine_ttx[:, flat]), self.block, warps=self.warps))
+        patch = cp.asnumpy(patch).reshape(len(peaks), 2 * half + 1, 2 * half + 1)   # (N, z, x)
         iz, ix = cp.asnumpy(iz), cp.asnumpy(ix)
 
         h = window // 2
         inner = patch[:, h:-h, h:-h].reshape(len(patch), -1)
         pz, px = np.unravel_index(inner.argmax(axis=1), (2 * half + 1 - 2 * h,) * 2)
-        rows, cols = pz[:, None] + np.arange(window), px[:, None] + np.arange(window)   # (N, window) inside the patch
+        rows, cols = pz[:, None] + np.arange(window), px[:, None] + np.arange(window)
         w = patch[np.arange(len(patch))[:, None, None], rows[:, :, None], cols[:, None, :]]
         w = w - w.min(axis=(1, 2), keepdims=True)
         total = np.maximum(w.sum(axis=(1, 2)), 1e-30)
@@ -196,15 +197,18 @@ class Pipeline:
         return x_mm, z_mm
 
     def step(self, raw):
-        # raw (A, R, E, S) complex64 numpy, one frame as recorded -> (N, 3) positions in mm (x, y, z)
+        # raw: one frame, numpy, (A, R, E, S) complex64 or (A, R, E, S, 2) int16 -> (N, 3) positions in mm (x, y, z)
         if self.profile:
             cp.cuda.Device().synchronize()
             self.clock = time.perf_counter()
-        frame = preprocess(cp.asarray(raw)[None], cfg, xp=cp)[0]
+        frame = cp.asarray(raw)
+        if frame.dtype == cp.int16:
+            frame = frame.astype(cp.float32).view(cp.complex64)[..., 0]
+        frame = preprocess(frame[None], cfg, xp=cp)[0]
         self.tick("upload + preprocess")
 
         ch = frame if (self.elem_step == 1 and len(self.angles) == n_ang) else frame[self.angles][:, :, ::self.elem_step]
-        img = das_triton(ch, self.coarse_pts, self.coarse_ttx, self.block, geom=self.geom)
+        img = das_triton(ch, self.coarse_pts, self.coarse_ttx, self.block, warps=self.warps, geom=self.geom)
         self.tick("beamform coarse grid")
 
         slot = self.count % self.n
@@ -223,11 +227,10 @@ class Pipeline:
         w = self.weights(m, self.frame_out % self.n)
         self.tick("svd weights")
 
-        mag = cp.abs(apply_weights_triton(self.img_hist[:m], w)).reshape(self.coarse_shape)
-        mag = cp.ascontiguousarray(mag.transpose(2, 0, 1))  # (Zc, Xc, Y) -> (Y, Zc, Xc)
+        mag = filtered_magnitude_triton(self.img_hist[:m], w, self.coarse_shape)  # (Y, Zc, Xc)
         self.tick("filter image")
 
-        peaks = self.detect_cupy(mag) if self.cupy_detect else self.detect(mag)
+        peaks = self.detect(mag)
         self.tick("detect")
         if len(peaks) == 0:
             return np.empty((0, 3))

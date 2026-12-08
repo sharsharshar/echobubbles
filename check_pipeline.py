@@ -1,6 +1,6 @@
 # pipeline.py checked against the cpu chain, then timed
 #   python check_pipeline.py 2d   one plane: same detections as algo.py on the same images? tracks vs their pipeline (~3 min)
-#   python check_pipeline.py 3d   all 25 planes: time per stage and end to end
+#   python check_pipeline.py 3d   the default 13 planes: time per stage and end to end
 import sys
 import time
 
@@ -30,8 +30,9 @@ speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["
 
 if "2d" in sys.argv:
     # one plane, so the cpu chain can keep up as a reference
-    p = Pipeline(planes=[12], refine=True)  # refined, so positions can be compared with algo.refine_patch
-    q = Pipeline(planes=[12])               # the default, coarse only
+    # exact_gram so this stays a strict check of the port: the default's quicker matrix update shifts a few detections
+    p = Pipeline(planes=[12], refine=True, exact_gram=True)  # refined, so positions can be compared with algo.refine_patch
+    q = Pipeline(planes=[12], exact_gram=True)               # coarse only
     gpu_dets, gpu_coarse, images = [], [], []
     for k in range(n_frames):
         gpu_dets.append(p.step(iq_raw[k]))
