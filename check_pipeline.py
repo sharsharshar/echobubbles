@@ -1,0 +1,107 @@
+# pipeline.py checked against the cpu chain, then timed
+#   python check_pipeline.py 2d   one plane: same detections as algo.py on the same images? tracks vs their pipeline (~3 min)
+#   python check_pipeline.py 3d   all 25 planes: time per stage and end to end
+import sys
+import time
+
+from scipy.spatial import cKDTree
+from ultratrace_ulm.svd import filtered_magnitude
+from ultratrace_ulm.tracking import compute_zscore_knee, detect_batch, kalman_tracking_3d
+
+from pipeline import *
+
+fr = cfg["frame_rate_hz"]
+startup = 24
+
+
+def find_tracks(dets, gate=(0.4, 0.4, 0.4)):
+    dets = [d if k >= startup else d[:0] for k, d in enumerate(dets)]
+    return kalman_tracking_3d(dets, max_distance_mm=gate, max_gap=3, min_track_length=5, max_cost=10)
+
+
+def near(a, b, r=0.5, dt=3):
+    if not a or not b:
+        return 0.0
+    P = lambda T: np.concatenate([np.c_[t["positions"], t["frames"] * (r / dt)] for t in T])
+    return float((cKDTree(P(b)).query(P(a))[0] <= 1.5 * r).mean())
+
+
+speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["frames"][-1] - t["frames"][0]) / fr)
+
+if "2d" in sys.argv:
+    # one plane, so the cpu chain can keep up as a reference
+    p = Pipeline(planes=[12])
+    gpu_dets, images = [], []
+    for k in range(n_frames):
+        gpu_dets.append(p.step(iq_raw[k]))
+        images.append(cp.asnumpy(p.img_hist[k % p.n]))
+    images = np.array(images).reshape(n_frames, *p.coarse_shape).transpose(0, 2, 1, 3)  # (F, 1, Zc, Xc)
+    x, y, z = p.x, p.y, p.z
+
+    # weights: streaming gram vs algo.svd_weights on the same images
+    W = svd_weights(images)
+    mag = np.abs(np.stack([apply_weights(images, W, k) for k in range(n_frames)])).astype(np.float32)
+    cpu_coarse = detect(mag, x[::2], y, z[::2], sigma=0.5, min_distance=1, window=3, min_peaks=250)
+    n_gpu, n_cpu = sum(len(d) for d in gpu_dets), sum(len(d) for d in cpu_coarse)
+    same = sum(len(a) == len(b) for a, b in zip(gpu_dets, cpu_coarse))
+    print(f"detections: gpu {n_gpu}, cpu chain on the same images {n_cpu}; frames with the same count: {same} of {n_frames}", flush=True)
+
+    dist_coarse, dist_ref = [], []
+    for k in range(n_frames):
+        if not len(cpu_coarse[k]) or not len(gpu_dets[k]):
+            continue
+        ch = apply_weights(iq, W, k).astype(np.complex64)
+        cpu_ref = np.array([refine_patch(ch, q, x, z) for q in cpu_coarse[k]])
+        dist_coarse += cKDTree(cpu_coarse[k]).query(gpu_dets[k])[0].tolist()
+        dist_ref += cKDTree(cpu_ref).query(gpu_dets[k])[0].tolist()
+    dc, dr = np.array(dist_coarse) * 1e3, np.array(dist_ref) * 1e3
+    print(f"gpu refined vs cpu coarse centroid: median {np.median(dc):.0f} um, 90th {np.percentile(dc, 90):.0f} um")
+    print(f"gpu refined vs cpu refined:         median {np.median(dr):.1f} um, 90th {np.percentile(dr, 90):.1f} um, max {dr.max():.0f} um, over 50 um: {(dr > 50).sum()} of {len(dr)}")
+
+    # tracks against their pipeline on mach's full-resolution images of the same plane
+    r0 = h5py.File("reference_y0_acq0.h5", "r")
+    X = r0["compound_image"][()]
+    ref_mag = filtered_magnitude(X, method="adaptive", frame_rate_hz=fr)
+    pk = detect_batch(ref_mag, 2.0, 2, 1.0)
+    th = compute_zscore_knee(np.concatenate([zs for _, _, zs in pk]))
+    ref_tr = find_tracks([localize(ref_mag[k], q[zs >= th], x, y, z) for k, (q, _, zs) in enumerate(pk)])
+    mach_coarse = X[:, :, ::2, ::2]
+    cpu_mach = find_tracks(detect(np.abs(sliding_svd(mach_coarse)).astype(np.float32), x[::2], y, z[::2], sigma=0.5, min_distance=1, window=3, min_peaks=250))
+    print(f"\nacq 0, y = 0 plane            tracks  median mm/s  ref track points found  its points near a ref track")
+    for name, tr in [("their pipeline (reference)", ref_tr), ("cpu chain on mach's images", cpu_mach), ("gpu pipeline, raw data in", find_tracks(gpu_dets))]:
+        sp = np.array([speed(t) for t in tr])
+        print(f"  {name:28s} {len(tr):4d}     {np.median(sp):6.1f}        {near(ref_tr, tr):5.0%}                  {near(tr, ref_tr):5.0%}")
+
+if "3d" in sys.argv:
+    for refine in [True, False]:
+        p = Pipeline(refine=refine, profile=True)
+        dets = [p.step(iq_raw[k]) for k in range(n_frames)]
+        steady = n_frames - 80
+        p.times = {}
+        for k in range(80):  # second pass over some frames just for steady-state timings (history is full, kernels compiled)
+            p.step(iq_raw[k])
+        print(f"\n3d, 25 planes, coarse grid {p.coarse_shape}, refine={refine}: {np.mean([len(d) for d in dets[100:]]):.0f} detections per frame")
+        for name, t in p.times.items():
+            print(f"  {name:24s} {t / 80 * 1e3:7.2f} ms")
+        print(f"  {'sum':24s} {sum(p.times.values()) / 80 * 1e3:7.2f} ms")
+
+        q = Pipeline(refine=refine)
+        for k in range(100):
+            q.step(iq_raw[k])
+        per_frame = []
+        for k in range(100, n_frames):
+            cp.cuda.Device().synchronize()
+            t0_ = time.perf_counter()
+            q.step(iq_raw[k])
+            cp.cuda.Device().synchronize()
+            per_frame.append(time.perf_counter() - t0_)
+        per = np.mean(per_frame)
+        print(f"  end to end, no profiling:  {per * 1e3:.2f} ms per frame = {1 / per:.0f} fps (need {fr:.0f})")
+        print(f"  slowest frame {np.max(per_frame) * 1e3:.1f} ms, 99th pct {np.percentile(per_frame, 99) * 1e3:.1f} ms")
+        if refine:
+            t0_ = time.perf_counter()
+            tr = find_tracks(dets, gate=(0.4, 1.11, 0.4))
+            t_track = time.perf_counter() - t0_
+            sp = np.array([speed(t) for t in tr])
+            print(f"  their tracker on all frames: {len(tr)} tracks, median {np.median(sp):.1f} mm/s, {np.mean(sp < 1):.0%} stationary, {t_track / n_frames * 1e3:.2f} ms per frame")
+    print(f"gpu memory: {cp.get_default_memory_pool().used_bytes() / 1e6:.0f} MB in use")
