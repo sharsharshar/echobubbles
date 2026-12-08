@@ -3,6 +3,7 @@ reference_slice.h5
 reference_y0_acq*.h5
 reference_full_acq*.h5
 reference_tracks_acq*.npz
+reference_dets_acq*.npz
 *.part
 __pycache__/
 thread_export/
