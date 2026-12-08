@@ -30,12 +30,14 @@ speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["
 
 if "2d" in sys.argv:
     # one plane, so the cpu chain can keep up as a reference
-    p = Pipeline(planes=[12])
-    gpu_dets, images = [], []
+    p = Pipeline(planes=[12], refine=True)  # refined, so positions can be compared with algo.refine_patch
+    q = Pipeline(planes=[12])               # the default, coarse only
+    gpu_dets, gpu_coarse, images = [], [], []
     for k in range(n_frames):
         gpu_dets.append(p.step(iq_raw[k]))
+        gpu_coarse.append(q.step(iq_raw[k]))
         images.append(cp.asnumpy(p.img_hist[k % p.n]))
-    images = np.array(images).reshape(n_frames, *p.coarse_shape).transpose(0, 2, 1, 3)  # (F, 1, Zc, Xc)
+    images = np.array(images).reshape(n_frames, *p.coarse_shape).transpose(0, 3, 1, 2)  # (F, Zc, Xc, 1) -> (F, 1, Zc, Xc)
     x, y, z = p.x, p.y, p.z
 
     # weights: streaming gram vs algo.svd_weights on the same images
@@ -45,6 +47,9 @@ if "2d" in sys.argv:
     n_gpu, n_cpu = sum(len(d) for d in gpu_dets), sum(len(d) for d in cpu_coarse)
     same = sum(len(a) == len(b) for a, b in zip(gpu_dets, cpu_coarse))
     print(f"detections: gpu {n_gpu}, cpu chain on the same images {n_cpu}; frames with the same count: {same} of {n_frames}", flush=True)
+
+    worst = max(np.abs(a - b).max() for a, b in zip(gpu_coarse, cpu_coarse) if len(a) and len(a) == len(b))
+    print(f"coarse-only positions, gpu vs cpu: {sum(len(d) for d in gpu_coarse)} detections, largest difference {worst * 1e3:.2f} um")
 
     dist_coarse, dist_ref = [], []
     for k in range(n_frames):
@@ -68,19 +73,20 @@ if "2d" in sys.argv:
     mach_coarse = X[:, :, ::2, ::2]
     cpu_mach = find_tracks(detect(np.abs(sliding_svd(mach_coarse)).astype(np.float32), x[::2], y, z[::2], sigma=0.5, min_distance=1, window=3, min_peaks=250))
     print(f"\nacq 0, y = 0 plane            tracks  median mm/s  ref track points found  its points near a ref track")
-    for name, tr in [("their pipeline (reference)", ref_tr), ("cpu chain on mach's images", cpu_mach), ("gpu pipeline, raw data in", find_tracks(gpu_dets))]:
+    for name, tr in [("their pipeline (reference)", ref_tr), ("cpu chain on mach's images", cpu_mach),
+                     ("gpu pipeline, coarse only", find_tracks(gpu_coarse)), ("gpu pipeline, refined", find_tracks(gpu_dets))]:
         sp = np.array([speed(t) for t in tr])
         print(f"  {name:28s} {len(tr):4d}     {np.median(sp):6.1f}        {near(ref_tr, tr):5.0%}                  {near(tr, ref_tr):5.0%}")
 
 if "3d" in sys.argv:
-    for refine in [True, False]:
+    for refine in [False, True]:
         p = Pipeline(refine=refine, profile=True)
         dets = [p.step(iq_raw[k]) for k in range(n_frames)]
         steady = n_frames - 80
         p.times = {}
         for k in range(80):  # second pass over some frames just for steady-state timings (history is full, kernels compiled)
             p.step(iq_raw[k])
-        print(f"\n3d, 25 planes, coarse grid {p.coarse_shape}, refine={refine}: {np.mean([len(d) for d in dets[100:]]):.0f} detections per frame")
+        print(f"\n3d, coarse grid (z, x, y) = {p.coarse_shape}, refine={refine}: {np.mean([len(d) for d in dets[100:]]):.0f} detections per frame")
         for name, t in p.times.items():
             print(f"  {name:24s} {t / 80 * 1e3:7.2f} ms")
         print(f"  {'sum':24s} {sum(p.times.values()) / 80 * 1e3:7.2f} ms")
