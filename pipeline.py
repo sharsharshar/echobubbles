@@ -61,7 +61,7 @@ second_gradient = cp.ElementwiseKernel(
     """, "second_gradient")
 
 
-# every 2nd of the 25 y planes, see reduced_pipeline.md
+# every 2nd of the 25 y planes, see notes.md
 PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
 
 
