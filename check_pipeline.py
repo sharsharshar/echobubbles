@@ -16,7 +16,7 @@ startup = 24
 
 def find_tracks(dets, gate=(0.4, 0.4, 0.4)):
     dets = [d if k >= startup else d[:0] for k, d in enumerate(dets)]
-    return kalman_tracking_3d(dets, max_distance_mm=gate, max_gap=3, min_track_length=5, max_cost=10)
+    return kalman_tracking_3d(dets, max_distance_mm=gate, max_gap=3, min_track_length=5, max_cost=10.0)
 
 
 def near(a, b, r=0.5, dt=3):

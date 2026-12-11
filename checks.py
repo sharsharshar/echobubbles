@@ -75,7 +75,7 @@ def their_detect(mag, x, y, z):
 
 def find_tracks(dets):
     dets = [d if k >= startup else d[:0] for k, d in enumerate(dets)]
-    return kalman_tracking_3d(dets, max_distance_mm=(0.4, 0.4, 0.4), max_gap=3, min_track_length=5, max_cost=10)
+    return kalman_tracking_3d(dets, max_distance_mm=(0.4, 0.4, 0.4), max_gap=3, min_track_length=5, max_cost=10.0)
 
 def near(a, b, r=0.5, dt=3):
     # fraction of a's track points within ~r mm and ~dt frames of one of b's

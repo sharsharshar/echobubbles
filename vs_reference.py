@@ -15,7 +15,7 @@ from pipeline import *
 
 fr = cfg["frame_rate_hz"]
 gate = (0.4, 1.11, 0.4)  # their default gate for this grid: 2 pixels per frame in x, y, z
-track = lambda dets: kalman_tracking_3d(dets, max_distance_mm=gate, max_gap=3, min_track_length=5, max_cost=10)
+track = lambda dets: kalman_tracking_3d(dets, max_distance_mm=gate, max_gap=3, min_track_length=5, max_cost=10.0)
 
 
 def their_svd_magnitude(X, chunk=100_000):
