@@ -1,8 +1,10 @@
+import os
 import urllib.request
 
 import h5py
 
-REFERENCE_URL = "https://pub-9c1be6312b2441eb8732660783d9ee81.r2.dev/beamformed_reference_216acq.h5"
+# link to their 444 gb beamformed file. not kept in the repo: export REFERENCE_URL=... before fetching
+REFERENCE_URL = os.environ.get("REFERENCE_URL")
 HEADERS = {"User-Agent": "curl/8.0"}  # cloudflare 403s python's default user agent
 
 
@@ -11,6 +13,8 @@ class HTTPRangeFile:
     # caches fixed-size blocks since hdf5 makes lots of small metadata reads
 
     def __init__(self, url, block_size=1 << 20):
+        if not url:
+            raise ValueError("no url: set REFERENCE_URL to the link for their beamformed reference file")
         self.url = url
         self.block_size = block_size
         self.pos = 0
