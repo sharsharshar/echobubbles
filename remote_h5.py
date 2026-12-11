@@ -1,10 +1,9 @@
-import os
 import urllib.request
 
 import h5py
 
-# link to their 444 gb beamformed file. not kept in the repo: export REFERENCE_URL=... before fetching
-REFERENCE_URL = os.environ.get("REFERENCE_URL")
+# link to their 444 gb beamformed file. not kept in the repo: paste it here before running fetch_reference.py
+REFERENCE_URL = ""
 HEADERS = {"User-Agent": "curl/8.0"}  # cloudflare 403s python's default user agent
 
 
@@ -14,7 +13,7 @@ class HTTPRangeFile:
 
     def __init__(self, url, block_size=1 << 20):
         if not url:
-            raise ValueError("no url: set REFERENCE_URL to the link for their beamformed reference file")
+            raise ValueError("no url: paste the link to their beamformed reference file into REFERENCE_URL in remote_h5.py")
         self.url = url
         self.block_size = block_size
         self.pos = 0
