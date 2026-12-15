@@ -1,5 +1,3 @@
-# the honest score: acquisitions nobody has looked at while choosing settings
-#   python heldout.py        (first run downloads 2 GB per acquisition and takes ~6 min each for their side)
 # six acquisitions picked at random (fixed seed) from the 216, leaving out every one used so far.
 # for each: our beamformed volume against mach's, and our tracks against the tracks their code makes from mach's volumes.
 # DON'T tune anything against these. if that happens they stop being a fair test: change the seed and say so
