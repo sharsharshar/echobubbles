@@ -1,15 +1,30 @@
 # D14: one frame at a time on the gpu, only using frames already seen
 #   preprocess -> beamform coarse grid -> svd clutter filter (last 64 frames) -> detect -> positions
-# no tracking in here: their tracker is run over all the frames afterwards (vs_reference.py)
+# no tracking in here: tracker.py links the positions frame by frame. the comparisons run their tracker over all the
+# frames afterwards (vs_reference.py)
 
+import ctypes
 import time
 from collections import deque
+from pathlib import Path
 
+import cupyx
 import scipy.linalg
 
 from gpu import *
-from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_triton, filtered_magnitude_triton, gram_row_triton,
-                     peak_list_triton, plane_stats_triton, rx_xy, smooth_partial_triton)
+from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_grid_triton, das_triton, filtered_magnitude_triton,
+                     gram_row_triton, peak_list_triton, plane_stats_triton, rx_xy, smooth_partial_triton, upsample_triton)
+
+
+def one_blas_thread():
+    # scipy's blas only, numpy has its own copy. its threads cost ~0.8 ms per frame on a 64 x 64 matrix
+    for path in Path(scipy.__file__).parent.parent.glob("scipy.libs/*openblas*"):
+        lib = ctypes.CDLL(str(path))
+        if hasattr(lib, "scipy_openblas_set_num_threads"):
+            lib.scipy_openblas_set_num_threads(1)
+
+
+one_blas_thread()
 
 
 def as_int16(raw):
@@ -68,19 +83,23 @@ PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
 class Pipeline:
     def __init__(self, planes=PLANES, n=64, c=13, min_hist=24, block=64, warps=1, refine=False, profile=False,
                  knee_frames=64, min_peaks=250, alpha=0.05, step=2, offset=0, elem_step=1, angles=None, exact_gram=False,
-                 delay=0):
+                 gram_step=16, linear=False, knee_every=4, delay=0):
         # planes      which y planes to image, None for all 25
         # step        coarse grid = every step-th fine point in z and x, starting at offset
         # elem_step   receive on every elem_step-th element along x
         # angles      which transmit angles to use (2 or 4)
         # refine      fine patch around each detection, moves x/z onto the full-grid position
         # exact_gram  svd matrix products all in float64 (slower, see gram_row_kernel)
+        # gram_step   svd matrix from every gram_step-th coarse point, 1 for all of them
+        # linear      beamform by interpolating between two samples like mach does, not from 2x upsampled ones (slower)
+        # knee_every  work out the detection threshold every knee_every-th frame, the last one holds in between
         # delay       clean the frame `delay` back from the newest, step() then returns frame self.frame_out
         self.n, self.c, self.min_hist, self.block, self.refine, self.profile = n, c, min_hist, block, refine, profile
         self.warps = warps
         self.knee_frames, self.min_peaks, self.alpha = knee_frames, min_peaks, alpha
+        self.knee_every, self.threshold = knee_every, None
         self.step_xz, self.offset, self.elem_step, self.exact_gram = step, offset, elem_step, exact_gram
-        self.delay, self.frame_out = delay, -1
+        self.gram_step, self.delay, self.frame_out = gram_step, delay, -1
         self.angles = list(range(n_ang)) if angles is None else list(angles)
         e = cp.arange(0, n_el, elem_step)
         self.geom = (cp.ascontiguousarray(rx_xy.reshape(n_rows, n_el, 2)[:, e].reshape(-1, 2)), n_rows, len(e), X_FIRST, PITCH_X * elem_step)
@@ -97,13 +116,23 @@ class Pipeline:
         idx = cp.asarray((zi * self.ny + yi) * self.nx + xi).ravel()
         self.coarse_pts = cp.ascontiguousarray(self.fine_pts[idx])
         self.coarse_ttx = cp.ascontiguousarray(self.fine_ttx[self.angles][:, idx])
+        self.axes = [cp.asarray(a, dtype=cp.float32) for a in (self.xc, self.y, self.zc)]
+        # the upsampled kernel does planes y and -y together, so it needs both
+        self.linear = linear or not np.allclose(self.y, -self.y[::-1])
 
         # last n frames, slot = frame number % n
         self.img_hist = cp.zeros((n, len(idx)), dtype=cp.complex64)
         if refine:
             self.ch_hist = cp.zeros((n, n_ang, n_rows, n_el, n_s), dtype=cp.complex64)
+        # the points the svd matrix is made from, side by side in memory
+        self.gram_hist = self.img_hist if gram_step == 1 else cp.zeros((n, len(range(0, len(idx), gram_step))), dtype=cp.complex64)
         self.gram = np.zeros((n, n), dtype=np.complex128)
         self.count = 0
+
+        # step_ahead: the frame being beamformed ahead, in four pieces because finish() waits for the gpu four times.
+        # the last one keeps the gpu busy after we return, while the caller does something with the positions
+        self.pieces = [(len(self.zc) * k // 4, len(self.zc) * (k + 1) // 4) for k in range(4)]
+        self.ahead, self.todo = None, []
 
         # detector sizes are in fine-grid pixels (sigma 1, min distance 2), scaled to the coarse grid
         sigma, self.min_distance = 1 / step, max(1, round(2 / step))
@@ -120,6 +149,22 @@ class Pipeline:
             now = time.perf_counter()
             self.times[name] = self.times.get(name, 0.0) + now - self.clock
             self.clock = now
+
+    def fetch(self, *arrays):
+        # gpu arrays -> numpy. a piece of the next frame is queued behind the copies, so the gpu has work
+        # while we wait for them and while the cpu uses them
+        out = [cupyx.empty_pinned(a.shape, a.dtype) for a in arrays]
+        for a, o in zip(arrays, out):
+            a.get(out=o, blocking=False)
+        copied = cp.cuda.get_current_stream().record()
+        self.work_ahead()
+        copied.synchronize()
+        return out
+
+    def work_ahead(self):
+        if self.todo:
+            img, _, ch = self.ahead
+            self.beamform(ch, img, *self.todo.pop(0))
 
     def weights(self, m, slot):
         # algo.svd_weights for one frame: (identity - top top^H)[slot], top = the c strongest eigenvectors
@@ -141,17 +186,23 @@ class Pipeline:
         smooth_partial_triton(mag, self.smooth_wts, self.sm, self.partial)
         plane_stats_triton(self.partial, self.stats_state, self.plane_stats, self.alphas[0 if self.first else 1])
         self.first = False
-        self.n_peaks[0] = 0
+        self.n_peaks.fill(0)
         peak_list_triton(self.sm, self.plane_stats, self.n_peaks, self.peak_idx, self.peak_z, self.min_distance)
-        n = int(self.n_peaks[0])
-        flat, peak_zs = self.peak_idx[:n], self.peak_z[:n]
+        # there are ~650 peaks. reading back 4096 costs less than asking how many first
+        n, flat, peak_zs = self.fetch(self.n_peaks, self.peak_idx[:4096], self.peak_z[:4096])
+        n = int(n[0])
+        if n > 4096:
+            flat, peak_zs = cp.asnumpy(self.peak_idx[:n]), cp.asnumpy(self.peak_z[:n])
         # pool = the last knee_frames frames' peaks
         drop = self.pool_sizes.popleft() if len(self.pool_sizes) == self.knee_frames else 0
         self.pool_sizes.append(n)
-        self.pool = peak_zs.copy() if self.pool is None else cp.concatenate([self.pool[drop:], peak_zs])
+        new = self.peak_z[:n]
+        self.pool = new.copy() if self.pool is None else cp.concatenate([self.pool[drop:], new])
         if len(self.pool) < self.min_peaks:
             return np.empty((0, 3), dtype=np.int64)
-        keep = np.sort(cp.asnumpy(flat[peak_zs >= knee_gpu(self.pool)]))  # the peak list is unordered
+        if self.threshold is None or self.count % self.knee_every == 0:
+            self.threshold = float(self.fetch(knee_gpu(self.pool))[0])
+        keep = np.sort(flat[:n][peak_zs[:n] >= self.threshold])  # the peak list is unordered
         return np.stack(np.unravel_index(keep, mag.shape), axis=1)
 
     def centroid(self, mag, peaks):
@@ -162,7 +213,7 @@ class Pipeline:
         inside = [(i >= 0) & (i < s) for i, s in zip(raw, mag.shape)]
         iy, iz, ix = [np.clip(i, 0, s - 1) for i, s in zip(raw, mag.shape)]
         flat = (iy[:, :, None, None] * mag.shape[1] + iz[:, None, :, None]) * mag.shape[2] + ix[:, None, None, :]
-        box = cp.asnumpy(mag.ravel()[cp.asarray(flat.ravel())]).reshape(flat.shape)  # (N, 3, 3, 3)
+        box = self.fetch(mag.ravel()[cp.asarray(flat.ravel())])[0].reshape(flat.shape)  # (N, 3, 3, 3)
         ok = inside[0][:, :, None, None] & inside[1][:, None, :, None] & inside[2][:, None, None, :]
         w = np.where(ok, box - np.where(ok, box, np.inf).min(axis=(1, 2, 3), keepdims=True), 0)
         total = w.sum(axis=(1, 2, 3))
@@ -196,28 +247,62 @@ class Pipeline:
         x_mm = (w.sum(axis=1) * self.x[ix[:, None] - half + cols]).sum(axis=1) / total * 1e3
         return x_mm, z_mm
 
+    def upload(self, raw):
+        # -> the preprocessed frame, and what gets beamformed: the elements and angles in use, upsampled
+        frame = cp.asarray(raw)
+        if frame.dtype == cp.int16:
+            frame = frame.astype(cp.float32).view(cp.complex64)[..., 0]
+        frame = preprocess(frame[None], cfg, xp=cp)[0]
+        ch = frame if (self.elem_step == 1 and len(self.angles) == n_ang) else frame[self.angles][:, :, ::self.elem_step]
+        return frame, ch if self.linear else upsample_triton(ch)
+
+    def beamform(self, ch, img, z_from, z_to):
+        # rows z_from to z_to of the coarse grid, into their place in img
+        if self.linear:
+            row = len(self.xc) * self.ny
+            at = slice(z_from * row, z_to * row)
+            img[at] = das_triton(ch, self.coarse_pts[at], self.coarse_ttx[:, at], self.block, warps=self.warps, geom=self.geom)
+        else:
+            das_grid_triton(ch, *self.axes, self.coarse_ttx, img, self.geom, z_from, z_to)
+
     def step(self, raw):
         # raw: one frame, numpy, (A, R, E, S) complex64 or (A, R, E, S, 2) int16 -> (N, 3) positions in mm (x, y, z)
         if self.profile:
             cp.cuda.Device().synchronize()
             self.clock = time.perf_counter()
-        frame = cp.asarray(raw)
-        if frame.dtype == cp.int16:
-            frame = frame.astype(cp.float32).view(cp.complex64)[..., 0]
-        frame = preprocess(frame[None], cfg, xp=cp)[0]
+        frame, ch = self.upload(raw)
         self.tick("upload + preprocess")
-
-        ch = frame if (self.elem_step == 1 and len(self.angles) == n_ang) else frame[self.angles][:, :, ::self.elem_step]
-        img = das_triton(ch, self.coarse_pts, self.coarse_ttx, self.block, warps=self.warps, geom=self.geom)
+        img = cp.empty(len(self.coarse_pts), dtype=cp.complex64)
+        self.beamform(ch, img, 0, len(self.zc))
         self.tick("beamform coarse grid")
+        return self.finish(img, frame)
 
+    def step_ahead(self, raw):
+        # step(), overlapped: starts beamforming this frame and meanwhile finishes the one before.
+        # returns the PREVIOUS call's positions (None the first time), the same ones step() gives.
+        # after the last frame, step_ahead(None) returns what's left. don't mix with step() on one Pipeline
+        before, self.ahead = self.ahead, None
+        if raw is not None:
+            frame, ch = self.upload(raw)
+            self.ahead, self.todo = (cp.empty(len(self.coarse_pts), dtype=cp.complex64), frame, ch), list(self.pieces)
+        if before is None:
+            cp.cuda.get_current_stream().synchronize()  # raw can be reused once we return
+        out = None if before is None else self.finish(*before[:2])
+        while self.todo:  # frames that finish early (filter still filling, no detections)
+            self.work_ahead()
+        return out
+
+    def finish(self, img, frame):
+        # beamformed coarse image -> positions
         slot = self.count % self.n
         self.count += 1
         m = min(self.count, self.n)
         self.img_hist[slot] = img
         if self.refine:
             self.ch_hist[slot] = frame
-        row = cp.asnumpy(gram_row_triton(self.img_hist, img, exact=self.exact_gram))
+        if self.gram_step > 1:
+            self.gram_hist[slot] = img[::self.gram_step]
+        row, = self.fetch(gram_row_triton(self.gram_hist, self.gram_hist[slot], exact=self.exact_gram))
         self.gram[slot, :], self.gram[:, slot] = row, row.conj()
         self.tick("history + gram row")
         self.frame_out = self.count - 1 - self.delay

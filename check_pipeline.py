@@ -30,9 +30,10 @@ speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["
 
 if "2d" in sys.argv:
     # one plane, so the cpu chain can keep up as a reference
-    # exact_gram so this stays a strict check of the port: the default's quicker matrix update shifts a few detections
-    p = Pipeline(planes=[12], refine=True, exact_gram=True)  # refined, so positions can be compared with algo.refine_patch
-    q = Pipeline(planes=[12], exact_gram=True)               # coarse only
+    # without the default's shortcuts so this stays a strict check of the port: they shift a few detections
+    strict = dict(planes=[12], exact_gram=True, gram_step=1, knee_every=1)
+    p = Pipeline(refine=True, **strict)  # refined, so positions can be compared with algo.refine_patch
+    q = Pipeline(**strict)               # coarse only
     gpu_dets, gpu_coarse, images = [], [], []
     for k in range(n_frames):
         gpu_dets.append(p.step(iq_raw[k]))
@@ -105,6 +106,17 @@ if "3d" in sys.argv:
         per = np.mean(per_frame)
         print(f"  end to end, no profiling:  {per * 1e3:.2f} ms per frame = {1 / per:.0f} fps (need {fr:.0f})")
         print(f"  slowest frame {np.max(per_frame) * 1e3:.1f} ms, 99th pct {np.percentile(per_frame, 99) * 1e3:.1f} ms")
+
+        q = Pipeline(refine=refine)
+        ahead, done = [], []
+        for k in range(n_frames):
+            ahead.append(q.step_ahead(iq_raw[k]))
+            done.append(time.perf_counter())
+        ahead = ahead[1:] + [q.step_ahead(None)]
+        per_frame = np.diff(done)[100:]
+        same = all(np.array_equal(a, b) for a, b in zip(ahead, dets))
+        print(f"  overlapped (step_ahead):   {per_frame.mean() * 1e3:.2f} ms per frame = {1 / per_frame.mean():.0f} fps, "
+              f"99th pct {np.percentile(per_frame, 99) * 1e3:.1f} ms, same detections as step: {same}")
         if refine:
             t0_ = time.perf_counter()
             tr = find_tracks(dets, gate=(0.4, 1.11, 0.4))

@@ -30,3 +30,8 @@ Takes acquisition 0 frame by frame and prints time per stage, ms per frame and f
 
 `Pipeline.step` in `pipeline.py` takes one frame as `(4 angles, 8 rows, 134 elements, 120 samples)` complex64
 and returns `(N, 3)` positions in mm.
+
+`Pipeline.step_ahead` gives the same positions one call later and keeps up with more frames per second: it beamforms
+the new frame while finishing the one before. `Tracker.update` in `tracker.py` takes those positions and links them
+into tracks, frame by frame. Together they hold the recording's 222 fps on the laptop RTX 5060, as long as nothing
+else is keeping the machine busy. Best with frames in page-locked memory (`cupyx.empty_pinned`).

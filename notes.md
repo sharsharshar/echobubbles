@@ -196,6 +196,267 @@ the script is gone (it changed nothing). what it did:
 - intervals: resample acquisitions with replacement 2,000 times, the difference in the score each time.
 - the other set of pixels is `Pipeline(offset=1)`.
 
+## the high-motion acquisitions (looked into 2026-12-15, nothing changed)
+
+question: on acquisitions where the tissue moves, the pipeline finds 21 to 35% of their track points where it
+finds 63% elsewhere. what goes wrong?
+
+answer: about half of it is their side, not ours. on those acquisitions their own result doesn't hold still,
+and 39% of their track points sit in a thin sheet at 14 to 16 mm that has none when the tissue is calm. against
+the part of their result that does hold still we find 51%, against 75% on calm ones. that remaining gap is in
+the clutter filter, and none of the settings we have closes it.
+
+four high-motion acquisitions (23, 25, 37, 80) against four calm ones (0, 7, 88, 150), frames 40+. all eight had
+been looked at before. "cut 30" = their pipeline with 30 components removed where it uses 24.
+
+### 1. their result is unstable there
+
+| | high motion | calm |
+|---|---|---|
+| their cut-30 run finds their own track points | 46% | 84% |
+| their detections that the cut-30 run also has | 34 to 41% | 78 to 82% |
+| signal left after their filter, share of the raw | 4e-06 to 2e-05 | 1.5e-06 to 1.7e-06 |
+| ... and how much of that going to cut 30 removes | about half | about a tenth |
+| their track points between 14 and 16 mm deep | 39% | 0% |
+| our track points between 14 and 16 mm deep | 19% | 0% |
+
+- the sheet is at the same depth in all four (median 15.0 to 15.3 mm), across the whole width in x and y. a thin
+  layer at one depth that only shows up when the tissue moves looks like a moving boundary getting through the
+  filter, not vessels. that's an inference: the tracks in it are about as straight as the deep ones (0.43
+  against 0.52, net over path), so their shape doesn't settle it.
+- it isn't the brightest part of the image (1.05 of the mean, 20 to 24 mm is 1.35).
+
+### 2. what's left once that is taken out
+
+"stable" = their tracks with half their points or more also in the cut-30 run (43 to 54% of their track points
+on the high-motion four, 84 to 90% on the calm four).
+
+| ours, default | high motion | calm |
+|---|---|---|
+| finds their track points | 26% | 68% |
+| finds their stable track points | 51% | 75% |
+| the same, only tracks deeper than 20 mm | 64% | 76% |
+| its points near theirs | 49% | 75% |
+| its points near theirs or near the cut-30 run's | 66% | 81% |
+
+by acquisition, finds their stable: 23 51%, 25 54%, 37 33%, 80 71%. on 37 even their stable tracks are mostly
+in the sheet (median depth 15.6 mm).
+
+### 3. what was tried on our side
+
+| | high motion | calm |
+|---|---|---|
+| detector's background from this frame only, `alpha=1` | finds stable 62%, near theirs 40% | 76%, 73% |
+| ... at the same share near either run (85%) | 33% where the default has 39% | 65% where it has 69% |
+| detection only once the window is full, `min_hist=64`, frames 80+ | 56% where the default has 55% | 75%, 74% |
+| remove 16 components, frames 96+ | 50% where 13 has 55% | 71% where 13 has 75% |
+| remove 19 | 46% | 65% |
+| our filter, their detector (not causal) | 39% | 72% |
+
+- the detector goes blind after a burst: on 23, 25 and 37 the filtered image is about twice as strong in frames
+  24 to 47, the running background takes that in, and frames 48 to 95 give 2 to 10 detections a frame where calm
+  ones give 35. `alpha=1` fixes that stretch (64% of their stable points there, the default 28%) and lets in more
+  that matches nothing everywhere else, so it loses at equal selectivity.
+- that stretch isn't the gap: from frame 96 on the high-motion four are still at 55% against 75%.
+- removing more components empties the sheet (our points above 16 mm: 20% at 13, 6% at 16, 0% at 22) and finds
+  less.
+  13 is the best in both groups.
+
+### 4. how common it is
+
+frame-to-frame change of the coarse image for all 216 (no reference file needed, 7 s each):
+
+| change | under 0.006 | 0.006 to 0.009 | 0.009 to 0.012 | 0.012 and over |
+|---|---|---|---|---|
+| acquisitions | 127 | 71 | 8 | 10 |
+
+- 18 of 216 are at 0.009 or over: 8 9 22 23 24 25 30 32 33 36 37 44 80 107 130 171 206 211. eleven of them are
+  between 8 and 44, so it's mostly one stretch of the session.
+- it's a tail, not two groups. 0.009 as the line comes from the scored ones: up to 0.0083 they score normally,
+  from 0.0109 they don't, nothing scored in between.
+- 14 of the 18 have never been scored (all but 23, 25, 37, 80).
+
+### 5. what to try next (nothing here is tested)
+
+in this order, stopping when the gap is closed:
+
+1. treat each depth separately. the leak is at 14 to 16 mm, but the filter and the detector's background are both
+   shared by the whole depth range.
+   - detector: one mean and spread per y plane, so the sheet raises the bar for the bubbles below it.
+     `smooth_stats_kernel` already sums in blocks of 1024 pixels (about 7 rows of z), they only get added up after.
+   - filter: one set of weights per depth band, removing more where the tissue moves. `gram_row_kernel` already
+     sums in blocks of 4096 points (about 2 rows of z), so a matrix per band is nearly free. each band adds an
+     eigenvector step on the cpu (0.2 to 0.3 ms).
+2. stop the detector going blind: hold or limit the background update while a burst passes. only helps the ~50
+   frames after one.
+3. motion correction: estimate the tissue's shift between frames and line them up before the filter. aims at the
+   likely cause, the most work, and tissue doesn't move as one piece.
+
+fallback: flag frames over a frame-to-frame change threshold as not to be trusted.
+
+develop on the eight acquisitions above, scored on their stable tracks, with the calm four not allowed to get
+worse. then score the winner once on the 14 high-motion ones never scored (28 GB to fetch).
+
+### caveats
+
+- four acquisitions a side, all looked at before, and everything in table 3 was tried on them.
+- "stable" is their result agreeing with itself, not truth.
+- nothing here says the sheet is tissue for certain, or that our 19% in it is wrong and their 39% is.
+
+### to run it again
+
+the scripts are gone. their side at a cutoff: the eigenvectors of frames-against-frames over the whole
+acquisition, keep all but the first 24 (or 30), then `detect_batch`, `compute_zscore_knee`,
+`subpixel_localize_3d`, `track` as in `their_tracks`. frame-to-frame change: mean of |image k - image k-1| over
+mean of |image| on `das_triton`'s coarse image. the rest is `Pipeline(...)` with the parameter named in the table.
+
+## going through the code for speed we missed (2026-12-28)
+
+### 1. done: 6.9 -> 5.6 ms per frame
+
+acquisition 0, frames 100+, six passes per row taken in turn. "before" is commit c53973a.
+
+| | ms per frame | fps | 99th pct | frame in to positions out |
+|---|---|---|---|---|
+| before | 6.9 | 145 | 10.5 | 6.9 ms |
+| `step` | 6.1 | 164 | 7.5 | 6.1 |
+| `step_ahead` | 5.6 | 179 | 6.3 | 11.2 |
+| `step`, page-locked frames | 5.6 | 180 | 7.2 | 5.6 |
+| `step_ahead`, page-locked frames | 5.2 | 191 | 5.8 | 10.5 |
+
+- one blas thread for the eigenvector step: about 0.8 ms (7.3 -> 6.4 in an earlier run), same detections. far more
+  than the 0.03 to 0.12 the step alone showed.
+- svd matrix from every 16th point (`gram_step=16`): about 0.4 ms. moves detections a little (7,739 against 7,737,
+  the count changes in three frames out of four) but not the scores:
+
+  | | all points: finds, near, tracks | every 16th | difference in finds, 95% interval |
+  |---|---|---|---|
+  | the four tuned on | 61.7%, 75.1%, 741 | 61.7%, 75.4%, 740 | -0.5 to +0.4 |
+  | the thirty | 60.6%, 72.4%, 4,784 | 61.0%, 72.6%, 4,847 | -0.1 to +1.0 |
+  | heldout.py's six | 54%, 72%, 851 (exact products) | 54%, 73%, 853 | |
+
+- `step_ahead`: beamforms the next frame in pieces, one queued before each wait for the gpu, so it doesn't idle
+  while the cpu works. same detections as `step`. saves about 0.5 ms, not the 1 to 2 guessed: the
+  gpu was already busy most of the frame. positions come out one call later.
+- the gpu is now the limit. its own work, timed back to back without waits: beamforming 3.1, threshold 0.6,
+  smoothing and peaks 0.2, filter 0.2, preprocessing 0.1, matrix row 0.05, about 4.3 ms before any copying.
+
+### 2. done: a new beamforming kernel, 5.6 -> 4.4 ms per frame
+
+`das_grid_kernel`, the default. `Pipeline(linear=True)` is the one before (and what planes without a mirror image
+fall back to). same acquisition and frames as above, seven passes per row taken in turn.
+
+| | ms per frame | fps | 99th pct | before this kernel |
+|---|---|---|---|---|
+| `step` | 4.75 | 211 | 6.4 | 5.8 |
+| `step_ahead` | 4.40 | 227 | 5.0 | 5.6 |
+| `step`, page-locked frames | 4.4 | 228 | 5.7 | |
+| `step_ahead`, page-locked frames | 4.1 | 244 | 5.0 | |
+
+frames released at the scanner's 222.43 per second for 60 s, time from a frame existing to its positions:
+
+| | median | 99th pct | |
+|---|---|---|---|
+| `step` | 925 ms | 2.1 s | falls behind, 2 s late after a minute |
+| `step`, page-locked | 4.2 | 114 | keeps up, with hiccups |
+| `step_ahead` | 9.1 | 376 | keeps up for 40 s, then a hiccup it can't recover from |
+| `step_ahead`, page-locked | 8.4 | 9.5 | keeps up, worst frame 12.5 ms |
+
+one run each on a quiet machine, and a good one: a later run of the last row had a 99th percentile of 19 ms and a
+worst of 36. section 3 has the numbers to go by.
+
+the kernel on its own, 3.1 -> 2.0 ms:
+- 2x upsampled samples, nearest one read instead of two interpolated: 3.1 -> 2.45, and 0.05 for the upsampling.
+- planes y and -y worked out together: 2.45 -> 2.0. row r is as far from one as row 7 - r is from the other, so
+  distance, taper and phase serve both.
+- sharing them between all pairs with the same |dy| (22 different ones for 104 pairs) sounded better and was slower
+  in all but one version: the running sums of 5 to 8 planes at once need too many registers. mirroring x as well
+  didn't help either.
+- the same thing in cuda c takes 1.7 ms. 0.3 ms to be had there.
+
+scores, new kernel against the one before:
+
+| | before: finds, near, tracks | new | difference, 95% interval |
+|---|---|---|---|
+| the thirty | 61.0%, 72.6%, 4,847 | 61.8%, 71.8%, 4,983 | finds +0.5 to +1.2, near -1.2 to -0.3 |
+| the four tuned on | 61.7%, 75.4%, 740 | 61.9%, 74.4%, 751 | finds -0.6 to +0.9, near -1.7 to -0.1 |
+| heldout.py's six | 54%, 73%, 853 | 56%, 71%, 905 | |
+| correlation with mach's image | 0.991 | 0.989 | |
+
+a small trade, not a gain: a few more tracks, slightly fewer of them near theirs. mach interpolates between two
+samples like the old kernel, so moving away from that costs agreement with it whether or not the image is worse.
+
+### 3. done: tracks per frame, at the scanner's rate
+
+`tracker.py` (from the track-guided-beamforming branch) is their tracker one frame at a time, 0.3 to 0.4 ms per
+frame on the cpu. 474 tracks on two acquisitions, identical to their batch tracker. with it on top, what section 2
+had no longer kept up: 4.5 ms per frame, 0.2 to 0.9 s late after a minute. two changes made the room:
+
+- threshold every 4th frame (`knee_every=4`): about 0.5 ms. it was redone every frame though 1/64 of the pool
+  changes.
+
+  | | every frame: finds, near, tracks | every 4th | difference in finds, 95% interval |
+  |---|---|---|---|
+  | the thirty | 61.8%, 71.8%, 4,983 | 61.7%, 71.7%, 4,983 | -0.2 to 0.0 |
+  | the four tuned on | 61.9%, 74.4%, 751 | 62.0%, 74.4%, 755 | 0.0 to +0.3 |
+
+- `step_ahead` beamforms in four pieces, not three. the last one runs while the caller tracks.
+
+with the tracker, as fast as possible, acquisition 0: `step_ahead` 4.1 ms (243 fps), page-locked 3.8 (263), `step`
+page-locked 4.4 (228).
+
+with the tracker, frames released at 222.43 per second, ms from a frame existing to its tracks:
+
+| | median | 99th pct | worst | |
+|---|---|---|---|---|
+| `step_ahead`, page-locked, 60 s, two runs | 7.9, 7.9 | 17, 27 | 34, 40 | keeps up |
+| `step_ahead`, page-locked int16, 5 min, seven acquisitions | 8.3 | 179 | 459 | keeps up, catches up after hiccups |
+| `step_ahead`, 60 s, two runs | 8.6, 8.4 | 206, 76 | 225, 116 | keeps up, catches up after hiccups |
+| `step`, page-locked, 60 s, two runs | 481, 1618 | | | falls behind |
+
+- only on a quiet machine. with another project's tests running on the windows side nothing kept up, seconds late
+  after a minute. the runs above were thrown out and redone if other python processes showed up.
+- the feed is simulated: frames already in memory, a loop over recordings.
+- `step_ahead` returns None the first time. don't pass that to `Tracker.update`, it would count as a frame.
+
+heldout.py's six with all of today's changes: finds 55%, near 71%, 911 tracks. without any of them 54%, 72%, 851.
+
+not done: the beamforming kernel in cuda c, 0.3 ms.
+
+### an idea for later: fourier beamforming (not tried)
+
+what it is: delay and sum works out every image point on its own, so the cost is points x channels x angles.
+fourier beamforming gets the whole image at once. take the fourier transform of the recorded echoes over time and
+over the elements: each frequency in there is one plane wave arriving from one direction, and it belongs to one
+spatial frequency of the image. so move every value to its place in the image's spectrum, transform back, done. the
+cost is a few ffts and one interpolation, and it hardly grows with the number of points. also called f-k migration
+or stolt migration, it comes from seismology.
+
+why it's not a drop-in here (from general knowledge and our geometry, nothing tested):
+- the simple version assumes a flat transmit wave. our transmit delays are curved.
+- the rows are 1.66 mm apart, two wavelengths. that's coarse for a transform across y. delay and sum has the same
+  problem but limits it with the f-number taper, which doesn't carry over exactly.
+- the image would differ from mach's, so everything needs scoring again.
+- the gain is largest for dense grids. ours is already 8x thinner than theirs and the kernel is down to 2 ms.
+
+worth a look if we ever want the full 0.2 mm grid or all 25 planes in real time.
+
+### 4. how good the cheaper reads are
+
+3,000 random points of acquisition 0, correlation with a near-ideal interpolation (16x upsampled):
+
+| | one frame | difference of two frames |
+|---|---|---|
+| linear between two samples (`linear=True`) | 0.9991 | 0.9984 |
+| nearest sample | 0.9927 | 0.9898 |
+| 2x upsampled, nearest (now) | 0.9988 | 0.9982 |
+| 4x upsampled, nearest | 0.9998 | 0.9996 |
+
+plain nearest is out: about 7 times the error.
+
+looked at and not worth it: tighter column skipping. the old kernel's blocks visit 74% of the (point, channel) pairs, 66% is the
+least possible, and single-plane tiles with a range per row came out at 77%.
+
 ## the upload: 16-bit samples and page-locked memory (waiting on a scanner feed)
 
 getting a frame from cpu memory onto the gpu and preprocessing it takes 0.9-1.2 ms on a good run, 1.7 on a bad

@@ -12,7 +12,7 @@ used_for_tuning = {0, 40, 80, 120, 160, 200}
 rng = np.random.default_rng(2026)
 acqs = sorted(int(a) for a in rng.choice([a for a in range(216) if a not in used_for_tuning], size=6, replace=False))
 startup = 40
-ours = {"ours, default": dict(), "ours, exact svd-matrix update": dict(exact_gram=True)}
+ours = {"ours, default": dict(), "ours, no shortcuts": dict(linear=True, exact_gram=True, gram_step=1, knee_every=1)}
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
         m = (np.abs(a) > 0) & (np.abs(b) > 0)
         return abs(np.vdot(a[m], b[m])) / (np.linalg.norm(a[m]) * np.linalg.norm(b[m]))
 
-    full = Pipeline(planes=None)  # only for its fine grid = their grid
+    full = Pipeline(planes=None, step=1)  # only to beamform on their grid
     rows = {name: [] for name in ["their pipeline", *ours]}
     print(f"held-out acquisitions: {acqs}")
     for acq in acqs:
@@ -32,8 +32,9 @@ def main():
         raw = f[f"acquisitions/{acq}/iq_frames"][()]
         with h5py.File(path, "r") as r:
             mach = r["compound_image"][100]                                       # (Y, Z, X)
-        frame = preprocess(cp.asarray(raw[100])[None], cfg, xp=cp)[0]
-        img = cp.asnumpy(das_triton(frame, full.fine_pts, full.fine_ttx)).reshape(full.nz, full.ny, full.nx).transpose(1, 0, 2)
+        img = cp.empty(len(full.coarse_pts), dtype=cp.complex64)
+        full.beamform(full.upload(raw[100])[1], img, 0, full.nz)
+        img = cp.asnumpy(img).reshape(full.coarse_shape).transpose(2, 0, 1)          # (Z, X, Y) -> (Y, Z, X)
         ref, low, knee_z, n_dets = their_tracks(path)
         line = f"acq {acq:3d}: beamformed volume vs mach's {corr(img, mach):.4f} | their pipeline {len(ref)} tracks"
         ref = after(ref, startup)
@@ -54,7 +55,7 @@ def main():
         found = sum(near(r, tr) * pts(r) for tr, r in rs) / sum(pts(r) for _, r in rs)
         agree = sum(near(tr, r) * pts(tr) for tr, r in rs) / max(pts(T), 1)
         print(f"  {name:32s}         {len(T):5d}     {np.median(sp):6.1f}              {found:4.0%}                     {agree:4.0%}")
-    print("for comparison, the four acquisitions settings were chosen on: finds 62%, 75% near theirs")
+    print("for comparison, the four acquisitions settings were chosen on: finds 62%, 74% near theirs")
 
 
 if __name__ == "__main__":
