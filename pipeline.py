@@ -12,8 +12,9 @@ import cupyx
 import scipy.linalg
 
 from gpu import *
-from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_grid_triton, das_triton, filtered_magnitude_triton,
-                     gram_row_triton, peak_list_triton, plane_stats_triton, rx_xy, smooth_partial_triton, upsample_triton)
+from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_grid_triton, das_triton, depth_stats_triton,
+                     filtered_magnitude_triton, gram_row_triton, peak_list_triton, rx_xy, smooth_partial_triton,
+                     upsample_triton)
 
 
 def one_blas_thread():
@@ -83,7 +84,10 @@ PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
 class Pipeline:
     def __init__(self, planes=PLANES, n=64, c=13, min_hist=24, block=64, warps=1, refine=False, profile=False,
                  knee_frames=64, min_peaks=250, alpha=0.05, step=2, offset=0, elem_step=1, angles=None, exact_gram=False,
-                 gram_step=16, linear=False, knee_every=4, delay=0):
+                 gram_step=16, linear=False, knee_every=4, floor=3.0, depth_mm=2.0, delay=0):
+        # floor       the svd filter removes every component over floor x the noise floor, so more when tissue moves.
+        #             None: always c of n
+        # depth_mm    the detector's background is per depth, smoothed over this much. None: one per y plane
         # planes      which y planes to image, None for all 25
         # step        coarse grid = every step-th fine point in z and x, starting at offset
         # elem_step   receive on every elem_step-th element along x
@@ -98,6 +102,7 @@ class Pipeline:
         self.warps = warps
         self.knee_frames, self.min_peaks, self.alpha = knee_frames, min_peaks, alpha
         self.knee_every, self.threshold = knee_every, None
+        self.floor, self.removed = floor, 0
         self.step_xz, self.offset, self.elem_step, self.exact_gram = step, offset, elem_step, exact_gram
         self.gram_step, self.delay, self.frame_out = gram_step, delay, -1
         self.angles = list(range(n_ang)) if angles is None else list(angles)
@@ -139,6 +144,10 @@ class Pipeline:
         taps = np.arange(-int(4 * sigma + 0.5), int(4 * sigma + 0.5) + 1)
         wts = np.exp(-0.5 * (taps / sigma) ** 2)
         self.smooth_wts = cp.asarray(wts / wts.sum())
+        # row i: how much every depth counts towards the background at depth i
+        rows = np.eye(len(self.zc))
+        self.depth_mix = cp.asarray(np.ones_like(rows) if depth_mm is None else
+                                    gaussian_filter1d(rows, depth_mm * 1e-3 / (self.zc[1] - self.zc[0]), axis=0))
         self.pool, self.pool_sizes = None, deque()
         self.sm, self.first = None, True
         self.times = {}
@@ -167,9 +176,18 @@ class Pipeline:
             self.beamform(ch, img, *self.todo.pop(0))
 
     def weights(self, m, slot):
-        # algo.svd_weights for one frame: (identity - top top^H)[slot], top = the c strongest eigenvectors
-        c = max(1, round(self.c * m / self.n))
-        _, top = scipy.linalg.eigh(self.gram[:m, :m], subset_by_index=[m - c, m - 1])
+        # algo.svd_weights for one frame: (identity - top top^H)[slot], top = the strongest eigenvectors, tissue
+        if self.floor is None:
+            c = max(1, round(self.c * m / self.n))
+            _, top = scipy.linalg.eigh(self.gram[:m, :m], subset_by_index=[m - c, m - 1])
+        else:
+            # noise floor = average eigenvalue below the strongest `most`
+            most = min(round(0.47 * self.n), m // 2)
+            ev, top = scipy.linalg.eigh(self.gram[:m, :m], subset_by_index=[m - most, m - 1])
+            noise = (np.trace(self.gram[:m, :m]).real - ev.sum()) / (m - most)
+            c = min(max(int((ev > self.floor * noise).sum()), round(m / 8), 1), most)
+            top = top[:, most - c:]
+        self.removed = c
         w = -top[slot] @ top.conj().T
         w[slot] += 1
         return cp.asarray(w)
@@ -178,16 +196,16 @@ class Pipeline:
         # algo.detect for one frame. mag (Y, Zc, Xc) gpu -> peak indices (N, 3) numpy, as (y, z, x)
         if self.sm is None:
             self.sm = cp.empty_like(mag)
-            self.partial = cp.empty((mag.shape[0], -(-mag.shape[1] * mag.shape[2] // 1024), 3), dtype=cp.float64)
-            self.stats_state, self.plane_stats = cp.zeros((2, mag.shape[0])), cp.empty((2, mag.shape[0]))
+            self.partial = cp.empty((*mag.shape[:2], 3), dtype=cp.float64)
+            self.stats_state, self.stats = cp.zeros((2, *mag.shape[:2])), cp.empty((2, *mag.shape[:2]))
             self.n_peaks = cp.zeros(1, dtype=cp.int32)
             self.alphas = cp.array([1.0]), cp.array([self.alpha])  # first frame, later frames
             self.peak_idx, self.peak_z = cp.empty(mag.size, dtype=cp.int32), cp.empty(mag.size, dtype=cp.float64)
         smooth_partial_triton(mag, self.smooth_wts, self.sm, self.partial)
-        plane_stats_triton(self.partial, self.stats_state, self.plane_stats, self.alphas[0 if self.first else 1])
+        depth_stats_triton(self.partial, self.depth_mix, self.stats_state, self.stats, self.alphas[0 if self.first else 1])
         self.first = False
         self.n_peaks.fill(0)
-        peak_list_triton(self.sm, self.plane_stats, self.n_peaks, self.peak_idx, self.peak_z, self.min_distance)
+        peak_list_triton(self.sm, self.stats, self.n_peaks, self.peak_idx, self.peak_z, self.min_distance)
         # there are ~650 peaks. reading back 4096 costs less than asking how many first
         n, flat, peak_zs = self.fetch(self.n_peaks, self.peak_idx[:4096], self.peak_z[:4096])
         n = int(n[0])

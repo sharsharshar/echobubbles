@@ -196,7 +196,7 @@ the script is gone (it changed nothing). what it did:
 - intervals: resample acquisitions with replacement 2,000 times, the difference in the score each time.
 - the other set of pixels is `Pipeline(offset=1)`.
 
-## the high-motion acquisitions (looked into 2026-12-15, nothing changed)
+## the high-motion acquisitions (looked into 2026-12-15, improved 2026-12-28: part 5)
 
 question: on acquisitions where the tissue moves, the pipeline finds 21 to 35% of their track points where it
 finds 63% elsewhere. what goes wrong?
@@ -276,26 +276,60 @@ frame-to-frame change of the coarse image for all 216 (no reference file needed,
   from 0.0109 they don't, nothing scored in between.
 - 14 of the 18 have never been scored (all but 23, 25, 37, 80).
 
-### 5. what to try next (nothing here is tested)
+### 5. what helped (2026-12-28)
 
-in this order, stopping when the gap is closed:
+the yardstick was the problem. their tracks are least reliable exactly here, so scoring against them hid what
+works. instead: synthetic bubbles added to the channel data, 64 per acquisition, straight paths of 30 frames at 5 to
+40 mm/s, 13 to 37 mm deep, 0.6 to 1.7 times as bright as the typical bubble both pipelines track. known paths, so
+finding them is truth. score = share of their points with one of our tracks (5+ frames) within 0.5 mm in x and z,
+1.4 mm in y, in the same frame. matches by chance: 0.1 to 0.4%.
 
-1. treat each depth separately. the leak is at 14 to 16 mm, but the filter and the detector's background are both
-   shared by the whole depth range.
-   - detector: one mean and spread per y plane, so the sheet raises the bar for the bubbles below it.
-     `smooth_stats_kernel` already sums in blocks of 1024 pixels (about 7 rows of z), they only get added up after.
-   - filter: one set of weights per depth band, removing more where the tissue moves. `gram_row_kernel` already
-     sums in blocks of 4096 points (about 2 rows of z), so a matrix per band is nearly free. each band adds an
-     eigenvector step on the cpu (0.2 to 0.3 ms).
-2. stop the detector going blind: hold or limit the background update while a burst passes. only helps the ~50
-   frames after one.
-3. motion correction: estimate the tissue's shift between frames and line them up before the filter. aims at the
-   likely cause, the most work, and tissue doesn't move as one piece.
+two changes, both the default now:
+- `floor=3`: remove every component above 3x the noise floor (the average eigenvalue below the strongest 30), not
+  always 13. comes to 11 to 13 on calm acquisitions and 15 to 20 on high-motion ones: moving tissue spreads over
+  more components, and what's left of it is 1.3 to 2x the usual noise.
+- `depth_mm=2`: the detector's mean and spread are per depth, smoothed over 2 mm, not one per y plane. what the
+  filter leaves is half as strong at 15 mm as at 30, so shallow bubbles were held to the deep ones' bar.
 
-fallback: flag frames over a frame-to-frame change threshold as not to be trusted.
+acquisitions never used for anything before, the 14 high-motion ones and 14 random others:
 
-develop on the eight acquisitions above, scored on their stable tracks, with the calm four not allowed to get
-worse. then score the winner once on the 14 high-motion ones never scored (28 GB to fetch).
+| | high motion | calm | our tracks without synthetic bubbles |
+|---|---|---|---|
+| before | 15.6% | 26.5% | 2,148 / 2,183 |
+| background per depth only | 16.7% | 29.3% | 2,024 / 2,109 |
+| noise floor only | 26.2% | 29.4% | 2,282 / 2,358 |
+| **both** | **28.5%** | **33.2%** | 2,149 / 2,300 |
+| both minus before, 95% interval | +8.6 to +17.9 | +4.9 to +8.1 | |
+
+better in 14 of 14 high-motion ones and 13 of 14 calm ones. at 13 to 17 mm: 2 -> 17% and 4 -> 24%.
+
+against their tracks it's a wash on calm ones and worse on some high-motion ones, as expected if theirs are partly
+the sheet:
+
+| | before: finds, near | now |
+|---|---|---|
+| the thirty | 61.7%, 71.7% | 62.5%, 71.4% |
+| the four tuned on (80 is high motion) | 62.0%, 74.4% | 59.7%, 72.7% |
+| heldout.py's six (37 is high motion) | 55%, 71% | 57%, 67% |
+| 37 alone | 21%, 41% | 11%, 15% |
+
+on 37 the synthetic bubbles found went from 1 to 21%.
+
+tried on the eight acquisitions above and not worth it:
+- a filter per depth band (4, 8, 16 bands): no better than one for the whole image once the number of components
+  follows the noise floor (24% against 23% on high motion).
+- lining frames up first by the tissue's phase, over 1, 2, 4, 8 mm or the whole image: 11 -> 12% at best. the shift
+  is small, 0.1 to 0.4 rad, 0.02 mm. so it's not the shift itself, and motion correction isn't the fix.
+- limiting how fast the detector's background follows a burst: no gain.
+- their batch filter on the same images, our detector: 12% on high motion, 50% on calm. with 40 components instead of
+  their 24: 29% and 45%. their fixed number fails there the same way ours did.
+
+costs 0.1 to 0.2 ms per frame. with the tracker, page-locked: 4.3 ms (232 fps), holds 222 fps for 60 s (median 8.2,
+worst 118 ms) and on acquisition 37 (median 9.9, worst 104). ordinary memory is now at the limit: 4.5 ms, median 55 ms
+late.
+
+still open: high motion is below calm (28 against 33%). and synthetic bubbles are perfect points in the same model the
+beamformer uses, so the percentages are for comparing versions, not for how many real bubbles we find.
 
 ### caveats
 
@@ -305,7 +339,11 @@ worse. then score the winner once on the 14 high-motion ones never scored (28 GB
 
 ### to run it again
 
-the scripts are gone. their side at a cutoff: the eigenvectors of frames-against-frames over the whole
+the scripts are gone. a synthetic bubble: per angle and element, the first arrival at its position (as `tx_arrivals`)
+plus the way back = tau, then brightness * exp(-2.896 (t - tau)^2) (t in us, the pulse length from the data's
+spectrum) * exp(-2 pi i f0 tau), minus the mean over elements, upsampled, beamformed and added to the image. brightness
+0.109 matches the median tracked bubble. seeds: `default_rng(4000 + acquisition)` for the table of 28, the 14 calm ones
+are 10 11 38 42 63 65 90 94 111 112 132 158 162 197. their side at a cutoff: the eigenvectors of frames-against-frames over the whole
 acquisition, keep all but the first 24 (or 30), then `detect_batch`, `compute_zscore_knee`,
 `subpixel_localize_3d`, `track` as in `their_tracks`. frame-to-frame change: mean of |image k - image k-1| over
 mean of |image| on `das_triton`'s coarse image. the rest is `Pipeline(...)` with the parameter named in the table.
