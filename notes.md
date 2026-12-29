@@ -397,6 +397,48 @@ an hour earlier the same code with the tracker inside took 4.75 ms and was up to
 commit before it was slow too (4.49). so 5 to 8% to spare when nothing else runs, none when something does. the
 separate process was a test, it's not in the repo.
 
+## sharing the machine with other programs (2026-12-28, nothing changed in the pipeline)
+
+question: the bubbles are meant to feed another algorithm. what happens when that runs next to the pipeline?
+
+answer: on this laptop it falls behind, and nothing in the code deals with falling behind. the kernels aren't the
+problem any more, the cpu side is.
+
+ms per frame, page-locked, acquisition 0 as fast as possible. the budget is 4.5. other programs are simulated:
+
+| | now, with the tracker | leaner cpu side, tracker in its own process |
+|---|---|---|
+| nothing else | 4.4 | 4.0 |
+| 4 of 16 cpu cores busy | 5.0 | 4.4 |
+| 8 cores busy | 5.4 | 4.7 |
+| a 0.5 ms gpu job every frame | 5.2 | 4.7 |
+| 4 cores + a 5 ms gpu job 30 times a second | 5.8 | 5.1 |
+
+- over budget means the delay grows without end: 2.9 s after 30 s with 4 cores busy.
+- with nearly no gpu work (1 plane instead of 13, no tracker) a frame still takes 2.8 ms. that's python, small copies
+  and the eigenvector step, and it's what a much faster gpu alone could get to. leaner: 2.2.
+- slow frames (over 7 ms) lose their time in the tracker and the pipeline's own python, hardly ever waiting for the
+  gpu. python's garbage collector pauses for up to 40 ms, but turning it off made no clear difference.
+- leaner = page-locked buffers and torch views kept between frames, fewer eigenvectors. a prototype, about 0.3 ms.
+  its eigenvector shortcut shifts detections slightly and was never scored.
+
+a rule for falling behind, prototype: when more than 3 frames late, only search every 2nd frame for bubbles. every
+frame still goes into the filter's history, so the filter isn't disturbed. 30 s at 222.43 per second, tracker apart:
+
+| | delay without it, at the end | with it | frames not searched | tracks |
+|---|---|---|---|---|
+| 4 cores busy | 2.5 s | 20 ms | 30% | 7,884 -> 4,590 |
+| 8 cores busy | 4.2 s | 216 ms | 50% | 2,077 |
+| 0.5 ms gpu job every frame | 3.7 s | 405 ms | 50% | 2,046 |
+
+so it trades tracks for being on time. fine for riding out a hiccup, not for a machine that's too slow all the time.
+
+to do before going live:
+- the rule above, and a count of how often it kicks in.
+- the tracker in its own process, together with whatever uses the tracks.
+- `Tracker.done` keeps every finished track for good. a live program has to hand them on and clear it.
+- run this again on the machine it will live on, with the real other algorithm.
+
 ## going through the code for speed we missed (2026-12-28)
 
 ### 1. done: 6.9 -> 5.6 ms per frame
