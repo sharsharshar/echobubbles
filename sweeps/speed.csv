@@ -1,0 +1,74 @@
+run,power,stage,version,slices,points,ms,log_line
+cpu only,not logged,preprocess,numpy,,,12.71,first:9087
+cpu only,not logged,tx_arrivals,numpy,1,10626,2161.34,first:9088
+cpu only,not logged,beamform,numpy,1,10626,7576.63,first:9089
+cpu only,not logged,svd_weights,numpy,1,10626,30.91,first:9090
+cpu only,not logged,"apply_weights, images",numpy,1,10626,7.59,first:9091
+cpu only,not logged,detect,numpy,1,10626,2.28,first:9092
+cpu only,not logged,"apply_weights, channels",numpy,,,191.28,first:9093
+cpu only,not logged,"fine patch, 81 points",numpy,,81,39.06,first:9094
+gpu 1,not logged,copy one frame to the gpu,cupy,,,0.66,first:10582
+gpu 1,not logged,tx_arrivals,numpy,1,10626,801.25,first:10583
+gpu 1,not logged,tx_arrivals,cupy,1,10626,5.31,first:10583
+gpu 1,not logged,beamform,numpy,1,10626,2529.03,first:10584
+gpu 1,not logged,beamform,"cupy, np swapped for cp",1,10626,2251.83,first:10584
+gpu 1,not logged,beamform,"cupy, vectorized",1,10626,61.54,first:10585
+gpu 1,not logged,svd_weights,numpy,1,10626,29.23,first:10586
+gpu 1,not logged,svd_weights,cupy,1,10626,5.21,first:10586
+gpu 1,not logged,"apply_weights, images",numpy,1,10626,4.59,first:10587
+gpu 1,not logged,"apply_weights, images",cupy,1,10626,0.05,first:10587
+gpu 1,not logged,"apply_weights, channels",numpy,,,100.27,first:10588
+gpu 1,not logged,"apply_weights, channels",cupy,,,1.00,first:10588
+gpu 1,not logged,"fine patch, 81 points",numpy,,81,23.78,first:10589
+gpu 1,not logged,"fine patch, 81 points",cupy,,81,0.64,first:10589
+gpu 2,battery (inferred),copy one frame to the gpu,cupy,,,3.70,first:11306
+gpu 2,battery (inferred),tx_arrivals,numpy,1,10626,2015.14,first:11307
+gpu 2,battery (inferred),tx_arrivals,cupy,1,10626,5.53,first:11307
+gpu 2,battery (inferred),beamform,numpy,1,10626,6372.62,first:11308
+gpu 2,battery (inferred),beamform,"cupy, np swapped for cp",1,10626,4746.39,first:11308
+gpu 2,battery (inferred),beamform,"cupy, vectorized",1,10626,77.03,first:11309
+gpu 2,battery (inferred),beamform,"triton, simple",1,10626,1.86,first:11310
+gpu 2,battery (inferred),beamform,"triton, fast",1,10626,1.57,first:11311
+gpu 2,battery (inferred),svd_weights,numpy,1,10626,72.37,first:11312
+gpu 2,battery (inferred),svd_weights,cupy,1,10626,7.66,first:11312
+gpu 2,battery (inferred),"apply_weights, images",numpy,1,10626,17.53,first:11313
+gpu 2,battery (inferred),"apply_weights, images",cupy,1,10626,0.16,first:11313
+gpu 2,battery (inferred),"apply_weights, channels",numpy,,,187.50,first:11314
+gpu 2,battery (inferred),"apply_weights, channels",cupy,,,1.18,first:11314
+gpu 2,battery (inferred),"apply_weights, channels",triton,,,1.38,first:11315
+gpu 2,battery (inferred),"fine patch, 81 points",numpy,,81,55.12,first:11316
+gpu 2,battery (inferred),"fine patch, 81 points",cupy,,81,2.18,first:11316
+gpu 2,battery (inferred),beamform,"triton, fast",25,265650,15.2,first:11319
+gpu 2,battery (inferred),"beamform, their 0.2 mm grid","triton, fast",25,1058750,63.0,first:11320
+gpu 3,plugged in,copy one frame to the gpu,cupy,,,0.69,first:11445
+gpu 3,plugged in,tx_arrivals,numpy,1,10626,758.73,first:11446
+gpu 3,plugged in,tx_arrivals,cupy,1,10626,5.23,first:11446
+gpu 3,plugged in,beamform,numpy,1,10626,2528.36,first:11447
+gpu 3,plugged in,beamform,"cupy, np swapped for cp",1,10626,1798.30,first:11447
+gpu 3,plugged in,beamform,"cupy, vectorized",1,10626,72.60,first:11448
+gpu 3,plugged in,beamform,"triton, simple",1,10626,1.17,first:11449
+gpu 3,plugged in,beamform,"triton, fast",1,10626,0.84,first:11450
+gpu 3,plugged in,svd_weights,numpy,1,10626,17.34,first:11451
+gpu 3,plugged in,svd_weights,cupy,1,10626,5.06,first:11451
+gpu 3,plugged in,"apply_weights, images",numpy,1,10626,3.12,first:11452
+gpu 3,plugged in,"apply_weights, images",cupy,1,10626,0.06,first:11452
+gpu 3,plugged in,"apply_weights, channels",numpy,,,105.00,first:11453
+gpu 3,plugged in,"apply_weights, channels",cupy,,,1.03,first:11453
+gpu 3,plugged in,"apply_weights, channels",triton,,,1.05,first:11454
+gpu 3,plugged in,"fine patch, 81 points",numpy,,81,25.21,first:11455
+gpu 3,plugged in,"fine patch, 81 points",cupy,,81,0.77,first:11455
+gpu 3,plugged in,beamform,"triton, fast",25,265650,10.6,first:11458
+gpu 3,plugged in,"beamform, their 0.2 mm grid","triton, fast",25,1058750,56.5,first:11459
+gpu 4,plugged in,beamform,numpy,1,10626,2535.81,first:11484
+gpu 4,plugged in,beamform,"cupy, vectorized",1,10626,72.76,first:11484
+gpu 4,plugged in,beamform,"triton, simple",1,10626,1.19,first:11485
+gpu 4,plugged in,beamform,"triton, fast",1,10626,0.98,first:11486
+gpu 4,plugged in,svd_weights,numpy,1,10626,16.88,first:11487
+gpu 4,plugged in,svd_weights,cupy,1,10626,5.09,first:11487
+gpu 4,plugged in,"apply_weights, channels",numpy,,,95.95,first:11488
+gpu 4,plugged in,"apply_weights, channels",triton,,,0.87,first:11488
+gpu 4,plugged in,beamform,"triton, fast",25,265650,10.8,first:11490
+gpu 4,plugged in,"beamform, their 0.2 mm grid","triton, fast",25,1058750,48.4,first:11491
+new kernel,not logged,beamform,"triton, fast, later version",13,138138,3.16,second:8411
+new kernel,not logged,"upsample the samples, for the row below",triton,13,138138,0.05,second:8412
+new kernel,not logged,beamform,"triton, upsampled and mirrored",13,138138,1.98,second:8419

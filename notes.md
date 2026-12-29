@@ -2,6 +2,24 @@
 
 things measured and decided that the code no longer shows. numbers are from the rtx 5060 laptop gpu under wsl.
 
+## numpy, cupy and triton (2026-12-07)
+
+beamforming one plane, 10,626 points, plugged in, all in one run:
+
+| | ms |
+|---|---|
+| numpy | 2,528 |
+| cupy, `np` swapped for `cp` | 1,798 |
+| cupy, vectorized | 72.6 |
+| triton, simple | 1.17 |
+| triton, fast | 0.84 |
+
+the other stages and runs are in sweeps/speed.csv, copied from the chat logs. compare within a run: the cpu was up to
+3 times slower in some. scaled to 25 planes the numpy pipeline is about 66 s per frame from this run, 194 s from the
+slowest one. the script is bench_gpu.py at commit 4c87572, with the numpy and cupy versions.
+
+sweeps/timeline.csv is the whole pipeline's ms per frame after each change, from the first cpu version to now.
+
 ## the reduced pipeline (shelved 2026-12-07)
 
 question: the default pipeline runs at 7-8 ms per frame on the rtx 5060 laptop gpu. the frame rate needs 4.5 ms.
@@ -111,6 +129,9 @@ their tracker on the detections from frame 40 on, and `near(theirs, ours)` / `ne
 track points. ms/frame was the mean over frames 130+, best of the four acquisitions. table 3 is the same,
 keeping only tracks of at least that many frames.
 
+the defaults have changed since. for the tracks in these tables every row also needs `floor=None, depth_mm=None,
+knee_scale=1, knee_every=1, gram_step=1, linear=True`. the ms per frame can't be had back.
+
 ## the filter's window and components, chosen again on new acquisitions (2026-12-14)
 
 question: n=64 and c=13 were picked while looking at six acquisitions. are they right, or right for those six?
@@ -179,22 +200,32 @@ the default didn't change, so all 30 count. frames 40+, minimum track length 5, 
 
 ### to run it again
 
-the script is gone (it changed nothing). what it did:
+every acquisition's numbers are in sweeps/filter.csv (rerun 2026-12-29, same grid as above). to do it again, for each
+acquisition and each (n, c):
+
+    from vs_reference import *
+    old = dict(floor=None, depth_mm=None, knee_scale=1, knee_every=1, gram_step=1, linear=True)
+    raw, ref = f[f"acquisitions/{acq}/iq_frames"][()], after(their_tracks(f"reference_full_acq{acq}.h5")[0], 96)
+    p = Pipeline(n=n, c=c, **old)
+    dets = [p.step(x) for x in raw]
+    ours = after(track([d if k >= 96 else d[:0] for k, d in enumerate(dets)]), 96)
+    near(ref, ours), near(ours, ref)    # acquisition 80 at (64, 13): 38.9%, 63.8%
+
+`old` is the pipeline as it was then. without it `c` does nothing, today's filter picks the number itself.
+sweeps/early.csv is the first filters tried, on one plane of acquisitions 0, 40 and 80 (scored as in checks.py).
 
 - the 30: `np.random.default_rng(2027).choice(...)` of 30 from the 216 without 0, 40, 80, 120, 160, 200 and
   heldout.py's six. that gave 2 7 16 19 23 25 28 54 59 72 81 88 92 96 103 114 117 126 129 134 140 150 152 178 183
   190 207 208 210 215. locked: 19 25 54 88 92 103 150 178 207 215 (one of every three when sorted by frame-to-frame
   change, picked with `default_rng(2028)`). the pool is the other 20.
-- frame-to-frame change = mean of |coarse image k - image k-1| over mean of |image|, from the default pipeline.
+- frame-to-frame change = mean of |coarse image k - image k-1| over mean of |image|, from the pipeline above.
 - the grid: n in 32, 48, 64, 80, 96 and c = round(s * n / 64) for s in 8, 10, 13, 16, 19, 22.
-- per setting and acquisition: `Pipeline(n=n, c=c)`, `p.step` on every frame, `track` on the detections from
-  frame 96 on, `their_tracks` cut at the same frame with `after` (all three from vs_reference.py).
 - the score: for minimum track lengths 5, 6, 7, 8, 10, 12, 14, 17, 20 keep our tracks of at least that length,
   `near(theirs, ours)` and `near(ours, theirs)` weighted by track points and summed over acquisitions, then
   read off finds at 80% near by interpolating between lengths.
 - best neighbourhood = the cell with the best average of itself and the cells next to it in the grid.
 - intervals: resample acquisitions with replacement 2,000 times, the difference in the score each time.
-- the other set of pixels is `Pipeline(offset=1)`.
+- the other set of pixels is the same with `offset=1`.
 
 ## the high-motion acquisitions (looked into 2026-12-15, improved 2026-12-28: part 5)
 
@@ -339,6 +370,9 @@ beamformer uses, so the percentages are for comparing versions, not for how many
 
 ### to run it again
 
+sweeps/motion.csv has part 5's 28 acquisitions with today's detector: 8 to 32 components always removed
+(`floor=None, c=...`) against the default ("adaptive"). "before" is `floor=None, depth_mm=None, knee_scale=1`.
+
 the scripts are gone. a synthetic bubble: per angle and element, the first arrival at its position (as `tx_arrivals`)
 plus the way back = tau, then brightness * exp(-2.896 (t - tau)^2) (t in us, the pulse length from the data's
 spectrum) * exp(-2 pi i f0 tau), minus the mean over elements, upsampled, beamformed and added to the image. brightness
@@ -396,6 +430,12 @@ speed with this, page-locked, on a quiet machine:
 an hour earlier the same code with the tracker inside took 4.75 ms and was up to 3 s late after a minute, and the
 commit before it was slow too (4.49). so 5 to 8% to spare when nothing else runs, none when something does. the
 separate process was a test, it's not in the repo.
+
+to run it again: plant bubbles as in the high-motion section, seeds `default_rng(5000 + acquisition)` for the 16 and
+8000 for the 20. run `Pipeline(depth_mm=2, knee_scale=1)` ("before") with one setting changed, with and without the
+bubbles, and keep the peaks over `threshold` x the knee for a range of thresholds. chance tracks: `track` on the frames
+from 40 on in a random order. reach and smoothing aren't parameters, set `p.min_distance` and `p.smooth_wts`. per
+acquisition in sweeps/detector.csv and sweeps/test.csv.
 
 ## sharing the machine with other programs (2026-12-28, nothing changed in the pipeline)
 
