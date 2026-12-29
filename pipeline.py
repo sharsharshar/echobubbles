@@ -84,10 +84,12 @@ PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
 class Pipeline:
     def __init__(self, planes=PLANES, n=64, c=13, min_hist=24, block=64, warps=1, refine=False, profile=False,
                  knee_frames=64, min_peaks=250, alpha=0.05, step=2, offset=0, elem_step=1, angles=None, exact_gram=False,
-                 gram_step=16, linear=False, knee_every=4, floor=3.0, depth_mm=2.0, delay=0):
+                 gram_step=16, linear=False, knee_every=4, floor=3.0, depth_mm=1.0, knee_scale=0.95,
+                 delay=0):
         # floor       the svd filter removes every component over floor x the noise floor, so more when tissue moves.
         #             None: always c of n
         # depth_mm    the detector's background is per depth, smoothed over this much. None: one per y plane
+        # knee_scale  the detection threshold as a share of their knee
         # planes      which y planes to image, None for all 25
         # step        coarse grid = every step-th fine point in z and x, starting at offset
         # elem_step   receive on every elem_step-th element along x
@@ -102,7 +104,7 @@ class Pipeline:
         self.warps = warps
         self.knee_frames, self.min_peaks, self.alpha = knee_frames, min_peaks, alpha
         self.knee_every, self.threshold = knee_every, None
-        self.floor, self.removed = floor, 0
+        self.floor, self.removed, self.knee_scale = floor, 0, knee_scale
         self.step_xz, self.offset, self.elem_step, self.exact_gram = step, offset, elem_step, exact_gram
         self.gram_step, self.delay, self.frame_out = gram_step, delay, -1
         self.angles = list(range(n_ang)) if angles is None else list(angles)
@@ -219,7 +221,7 @@ class Pipeline:
         if len(self.pool) < self.min_peaks:
             return np.empty((0, 3), dtype=np.int64)
         if self.threshold is None or self.count % self.knee_every == 0:
-            self.threshold = float(self.fetch(knee_gpu(self.pool))[0])
+            self.threshold = self.knee_scale * float(self.fetch(knee_gpu(self.pool))[0])
         keep = np.sort(flat[:n][peak_zs[:n] >= self.threshold])  # the peak list is unordered
         return np.stack(np.unravel_index(keep, mag.shape), axis=1)
 

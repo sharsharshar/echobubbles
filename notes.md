@@ -348,6 +348,55 @@ acquisition, keep all but the first 24 (or 30), then `detect_batch`, `compute_zs
 `subpixel_localize_3d`, `track` as in `their_tracks`. frame-to-frame change: mean of |image k - image k-1| over
 mean of |image| on `das_triton`'s coarse image. the rest is `Pipeline(...)` with the parameter named in the table.
 
+## the detector's settings, against synthetic bubbles (2026-12-28)
+
+they had never been swept. a lower threshold finds more bubbles and lets in more junk, so both are counted:
+- found: share of the synthetic bubbles' points inside a track (as in the high-motion section, part 5).
+- chance tracks: tracks the tracker still makes when the frames are shuffled. nothing real survives that.
+
+chosen on 16 acquisitions (23 25 80 9 24 32 36 130 and 10 11 38 42 63 65 90 94), 64 synthetic bubbles in each. found
+is at 17 chance tracks per acquisition for every row, what the detector let in before:
+
+| | found | difference, 95% interval |
+|---|---|---|
+| before | 31.2% | |
+| background over 1 mm of depth, not 2 | 32.8% | +1.0 to +3.3 |
+| peaks at least 3 coarse pixels apart, not 2 ("reach 2") | 35.1% | +2.9 to +5.7 |
+| both | 36.1% | +3.5 to +7.2 |
+
+no gain (first 11 of the 16): background memory (`alpha` 0.02, 0.1; 0.2 and 1 are worse), threshold from 16 or 128
+frames or a fixed z of 5, less smoothing. worse: more smoothing, background over 4 or 8 mm.
+
+**reach 2 was rejected.** it looks best on lone bubbles and merges close ones. pairs side by side 1.2 mm apart: 28.7%
+found before, 23.7% with it, 31.3% with what was picked. 6% of their track points and 5% of ours have another track
+that close. against their tracks it lost 3.5 points on the thirty.
+
+picked: `depth_mm=1`, `knee_scale=0.95` (threshold at 95% of the knee). tested on 20 others with new synthetic
+bubbles: 12 calm ones never used before and 8 high-motion ones (there are no unused ones left):
+
+| | found: before | now | chance tracks |
+|---|---|---|---|
+| high motion, 8 | 29.2% | 31.3% | 15.9 -> 15.5 |
+| calm, 12 | 33.2% | 36.2% | 20.3 -> 20.9 |
+| all, difference 95% | | +2.1 to +3.2, better in 20 of 20 | -0.3 to +1.0 |
+
+against their tracks: the thirty 62.5%, 71.4% -> 63.1%, 69.5% (finds, near). heldout.py's six 57%, 67% -> 57%, 65%.
+about 60 detections a frame instead of 45, so the tracker takes a little longer.
+
+speed with this, page-locked, on a quiet machine:
+
+| | ms per frame | at 222.43 per second: median, 99th, worst |
+|---|---|---|
+| tracker in the same process | 4.27 (234 fps) | |
+| tracker in its own process | 4.13 (242 fps) | 60 s: 8.2, 10.9, 18 ms |
+| ... for 5 minutes | | 8.2, 10.7, 32 ms |
+| ... acquisition 37 | | 8.3, 12.7, 33 ms |
+| ... ordinary memory | 4.3 to 5.6 | 8.7, 12.2, 19 ms |
+
+an hour earlier the same code with the tracker inside took 4.75 ms and was up to 3 s late after a minute, and the
+commit before it was slow too (4.49). so 5 to 8% to spare when nothing else runs, none when something does. the
+separate process was a test, it's not in the repo.
+
 ## going through the code for speed we missed (2026-12-28)
 
 ### 1. done: 6.9 -> 5.6 ms per frame
@@ -459,7 +508,8 @@ with the tracker, frames released at 222.43 per second, ms from a frame existing
 
 heldout.py's six with all of today's changes: finds 55%, near 71%, 911 tracks. without any of them 54%, 72%, 851.
 
-not done: the beamforming kernel in cuda c, 0.3 ms.
+not done: the beamforming kernel in cuda c, 0.3 ms. the eigenvector step gets the 30 strongest vectors and uses 11 to
+20 of them: 0.41 ms, 0.28 for 18. at most 0.1 ms there.
 
 ### an idea for later: fourier beamforming (not tried)
 

@@ -31,7 +31,7 @@ speed = lambda t: np.linalg.norm(t["positions"][-1] - t["positions"][0]) / ((t["
 if "2d" in sys.argv:
     # one plane, so the cpu chain can keep up as a reference
     # without the default's shortcuts, and with algo.py's fixed filter and background, so this stays a strict check
-    strict = dict(planes=[12], exact_gram=True, gram_step=1, knee_every=1, floor=None, depth_mm=None)
+    strict = dict(planes=[12], exact_gram=True, gram_step=1, knee_every=1, floor=None, depth_mm=None, knee_scale=1)
     p = Pipeline(refine=True, **strict)  # refined, so positions can be compared with algo.refine_patch
     q = Pipeline(**strict)               # coarse only
     gpu_dets, gpu_coarse, images = [], [], []

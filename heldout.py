@@ -12,7 +12,7 @@ used_for_tuning = {0, 40, 80, 120, 160, 200}
 rng = np.random.default_rng(2026)
 acqs = sorted(int(a) for a in rng.choice([a for a in range(216) if a not in used_for_tuning], size=6, replace=False))
 startup = 40
-ours = {"ours, default": dict(), "ours, as first held out": dict(linear=True, exact_gram=True, gram_step=1, knee_every=1, floor=None, depth_mm=None)}
+ours = {"ours, default": dict(), "ours, as first held out": dict(linear=True, exact_gram=True, gram_step=1, knee_every=1, floor=None, depth_mm=None, knee_scale=1)}
 
 
 def main():
@@ -55,7 +55,7 @@ def main():
         found = sum(near(r, tr) * pts(r) for tr, r in rs) / sum(pts(r) for _, r in rs)
         agree = sum(near(tr, r) * pts(tr) for tr, r in rs) / max(pts(T), 1)
         print(f"  {name:32s}         {len(T):5d}     {np.median(sp):6.1f}              {found:4.0%}                     {agree:4.0%}")
-    print("for comparison, the four acquisitions settings were chosen on: finds 60%, 73% near theirs")
+    print("for comparison, the four acquisitions settings were chosen on: finds 60%, 72% near theirs")
 
 
 if __name__ == "__main__":
