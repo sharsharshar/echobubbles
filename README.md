@@ -35,3 +35,10 @@ and returns `(N, 3)` positions in mm.
 the new frame while finishing the one before. `Tracker.update` in `tracker.py` takes those positions and links them
 into tracks, frame by frame. Together they hold the recording's 222 fps on the laptop RTX 5060, as long as nothing
 else is keeping the machine busy. Best with frames in page-locked memory (`cupyx.empty_pinned`).
+
+## Comparing with the original repo
+
+The results in `notes.md` are scored against the output of the original repo's SVD filter, detector and
+tracker, which come from an already beamformed version of the recording (444 GB). Some scripts assume you
+have pieces of it (the `reference_*.h5` files, see `fetch_reference.py`): `check_pipeline.py 2d`,
+`checks.py`, `vs_reference.py` and `heldout.py`.
