@@ -1,19 +1,27 @@
-when,version,run,seconds,mean_ms_late,median,p95,p99,worst,at_the_end
-2026-12-30 12:20,tracker in the loop,1,60,,8.7,,508.0,523,8.3
-2026-12-30 12:20,tracker in its own process,1,60,,8.5,,17.8,49,8.6
-2026-12-30 12:37,tracker in the loop,1,60,,8.2,,15.7,24.1,8.1
-2026-12-30 12:37,tracker in its own process,1,60,,8.3,,10.6,26.5,8.2
-2026-12-30 12:44,tracker in the loop,1,60,,8.2,,14.9,19.1,8.2
-2026-12-30 12:44,tracker in its own process,1,60,,8.3,,16.1,99.3,15.0
-2026-12-30 12:53,tracker in the loop,1,60,10.6,8.2,26.0,51.6,87.5,8.1
-2026-12-30 12:53,tracker in its own process,1,60,8.4,8.3,9.5,10.5,27.5,8.4
-2026-12-30 12:53,tracker in its own process,2,60,8.5,8.3,9.6,10.8,22.0,8.6
-2026-12-30 12:53,tracker in the loop,2,60,96.0,8.9,376.2,405.6,444.7,8.1
-2026-12-30 12:53,tracker in the loop,3,60,8.9,8.2,12.5,19.4,55.1,8.5
-2026-12-30 12:53,tracker in its own process,3,60,10.9,8.5,13.0,81.3,110.8,8.7
-2026-12-30 12:53,tracker in its own process,4,60,8.6,8.4,10.0,11.4,17.5,8.1
-2026-12-30 12:53,tracker in the loop,4,60,8.8,8.1,12.1,17.8,30.3,8.0
-2026-12-30 12:53,tracker in the loop,5,60,25.2,8.5,161.1,291.3,300.9,8.7
-2026-12-30 12:53,tracker in its own process,5,60,9.1,8.6,11.1,19.4,56.5,8.3
-2026-12-30 12:53,tracker in the loop,all,300,29.9,8.3,251.1,376.2,444.7,
-2026-12-30 12:53,tracker in its own process,all,300,9.1,8.4,10.1,23.3,110.8,
+when,version,run,seconds,mean_ms_late,median,p95,p99,worst,at_the_end,best
+2026-12-30 12:20,tracker in the loop,1,60,,8.7,,508.0,523,8.3,
+2026-12-30 12:20,tracker in its own process,1,60,,8.5,,17.8,49,8.6,
+2026-12-30 12:37,tracker in the loop,1,60,,8.2,,15.7,24.1,8.1,
+2026-12-30 12:37,tracker in its own process,1,60,,8.3,,10.6,26.5,8.2,
+2026-12-30 12:44,tracker in the loop,1,60,,8.2,,14.9,19.1,8.2,
+2026-12-30 12:44,tracker in its own process,1,60,,8.3,,16.1,99.3,15.0,
+2026-12-30 12:53,tracker in the loop,1,60,10.6,8.2,26.0,51.6,87.5,8.1,
+2026-12-30 12:53,tracker in its own process,1,60,8.4,8.3,9.5,10.5,27.5,8.4,
+2026-12-30 12:53,tracker in its own process,2,60,8.5,8.3,9.6,10.8,22.0,8.6,
+2026-12-30 12:53,tracker in the loop,2,60,96.0,8.9,376.2,405.6,444.7,8.1,
+2026-12-30 12:53,tracker in the loop,3,60,8.9,8.2,12.5,19.4,55.1,8.5,
+2026-12-30 12:53,tracker in its own process,3,60,10.9,8.5,13.0,81.3,110.8,8.7,
+2026-12-30 12:53,tracker in its own process,4,60,8.6,8.4,10.0,11.4,17.5,8.1,
+2026-12-30 12:53,tracker in the loop,4,60,8.8,8.1,12.1,17.8,30.3,8.0,
+2026-12-30 12:53,tracker in the loop,5,60,25.2,8.5,161.1,291.3,300.9,8.7,
+2026-12-30 12:53,tracker in its own process,5,60,9.1,8.6,11.1,19.4,56.5,8.3,
+2026-12-30 12:53,tracker in the loop,all,300,29.9,8.3,251.1,376.2,444.7,,
+2026-12-30 12:53,tracker in its own process,all,300,9.1,8.4,10.1,23.3,110.8,,
+2026-12-30 13:20,tracker in the loop,1,60,8.4,8.0,10.3,12.3,18.8,8.1,
+2026-12-30 13:20,tracker in its own process,1,60,8.4,8.2,9.5,10.4,12.5,8.2,
+2026-12-30 13:20,tracker in the loop,all,60,8.4,8.0,10.3,12.3,18.8,,
+2026-12-30 13:20,tracker in its own process,all,60,8.4,8.2,9.5,10.4,12.5,,
+2026-12-30 14:12,tracker in the loop,1,60,8.4,7.8,10.2,23.1,38.3,7.7,6.5
+2026-12-30 14:12,tracker in its own process,1,60,8.2,8.1,9.4,10.2,15.3,7.9,6.6
+2026-12-30 14:12,tracker in the loop,all,60,8.4,7.8,10.2,23.1,38.3,,6.5
+2026-12-30 14:12,tracker in its own process,all,60,8.2,8.1,9.4,10.2,15.3,,6.6

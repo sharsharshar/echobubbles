@@ -167,23 +167,23 @@ if "live" in sys.argv:
     print("\nas fast as possible, 4 passes of 4 s each")
     for name, passes in ms.items():
         m, every = [x.mean() for x in passes], np.concatenate(passes)
-        rows[name] = [f"{v:.2f}" for v in (np.mean(m), min(m), max(m))] + [f"{np.percentile(every, q):.1f}" for q in (95, 99)]
+        rows[name] = [f"{v:.2f}" for v in (np.mean(m), min(m), max(m))] + [f"{np.percentile(every, q):.1f}" for q in (95, 99, 0, 100)]
         print(f"  {name:42s} {np.mean(m):.2f} ms per frame = {1e3 / np.mean(m):.0f} fps, passes {min(m):.2f} to {max(m):.2f}, "
-              f"95th pct {np.percentile(every, 95):.1f}, 99th {np.percentile(every, 99):.1f}")
+              f"95th pct {np.percentile(every, 95):.1f}, 99th {np.percentile(every, 99):.1f}, best {every.min():.1f}, worst {every.max():.1f}")
     runs = int(next((a for a in sys.argv[1:] if a.isdigit()), 1))
     stats = lambda x: (np.mean(x), np.median(x), np.percentile(x, 95), np.percentile(x, 99), np.max(x))
     paced, late = [], {"tracker in the loop": [], "tracker in its own process": []}
     for r in range(runs):
         for name in list(late)[::1 if r % 2 == 0 else -1]:
             late[name].append(live(60, *ways[name], paced=True)[1])
-            paced.append([when, name, r + 1, 60, *(f"{v:.1f}" for v in (*stats(late[name][-1]), np.median(late[name][-1][-222:])))])
+            paced.append([when, name, r + 1, 60, *(f"{v:.1f}" for v in (*stats(late[name][-1]), np.median(late[name][-1][-222:]), late[name][-1].min()))])
     print(f"\nframes at {fr:.0f} per second for 60 s, ms from a frame to its tracks, {runs} runs each")
     for name, x in late.items():
         mean, median, p95, p99, worst = stats(np.concatenate(x))
         m, ends = [y.mean() for y in x], [np.median(y[-222:]) for y in x]
-        print(f"  {name:28s} mean {mean:.1f}, runs {min(m):.1f} to {max(m):.1f} | median {median:.1f} | 95th pct {p95:.1f} | 99th {p99:.1f} | worst {worst:.0f}, "
+        print(f"  {name:28s} mean {mean:.1f}, runs {min(m):.1f} to {max(m):.1f} | median {median:.1f} | 95th pct {p95:.1f} | 99th {p99:.1f} | best {min(y.min() for y in x):.1f} | worst {worst:.0f}, "
               f"runs {min(y.max() for y in x):.0f} to {max(y.max() for y in x):.0f} | at the end {min(ends):.1f} to {max(ends):.1f}")
-        paced.append([when, name, "all", 60 * runs, *(f"{v:.1f}" for v in (mean, median, p95, p99, worst)), ""])
+        paced.append([when, name, "all", 60 * runs, *(f"{v:.1f}" for v in (mean, median, p95, p99, worst)), "", f"{min(y.min() for y in x):.1f}"])
     for path, new in (("sweeps/live.csv", [[when, name, *r] for name, r in rows.items()]), ("sweeps/live_paced.csv", paced)):
         with open(path, "a", newline="") as file:
             csv.writer(file, lineterminator="\n").writerows(new)

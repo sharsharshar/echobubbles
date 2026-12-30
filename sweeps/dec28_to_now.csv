@@ -1,0 +1,9 @@
+when,commit,version,tracker,mean,fps,lowest_pass,highest_pass,p95,p99,best,worst,passes,frames
+2026-12-30 14:12,29724b8,Dec 28,in the loop,4.45,225,4.35,4.61,5.7,6.7,2.3,21.7,8,5390
+2026-12-30 14:12,be338ec,+ bigger first piece,in the loop,4.18,239,4.03,4.31,5.5,6.6,2.4,9.9,8,5737
+2026-12-30 14:12,12f84e2,+ detector in float32,in the loop,4.00,250,3.86,4.22,5.4,6.8,2.0,14.2,8,5991
+2026-12-30 14:12,9abea27,+ re and im in one read,in the loop,3.81,262,3.67,4.07,5.1,6.3,2.0,11.3,8,6294
+2026-12-30 14:12,29724b8,Dec 28,own process,4.32,232,4.17,4.45,5.6,6.3,1.4,9.8,8,5555
+2026-12-30 14:12,be338ec,+ bigger first piece,own process,3.99,251,3.91,4.11,5.1,6.2,1.6,8.1,8,6006
+2026-12-30 14:12,12f84e2,+ detector in float32,own process,3.85,260,3.77,4.00,5.1,6.2,1.5,10.9,8,6225
+2026-12-30 14:12,9abea27,+ re and im in one read,own process,3.66,273,3.58,3.77,5.0,6.1,1.5,11.2,8,6548

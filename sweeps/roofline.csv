@@ -1,0 +1,8 @@
+kernel,us_per_frame,fp32_Mflop,fp64_Mflop,footprint_read_MB,footprint_written_MB,flop_per_byte,Gflop_per_s,roof_Gflop_per_s_dram,limit,pct_of_roof,GB_per_s_if_all_from_dram
+das_grid_kernel (one launch),1830.8,7846.6,0.00,10.44,1.11,679,4286,17190,fp32,25,6
+weighted_sum_mag_kernel,198.4,97.3,0.00,70.73,0.55,1.37,491,502,memory,98,359
+smooth_stats_kernel,161.1,0.0,17.68,0.55,0.58,15.7,110,290,fp64,38,7
+peak_list_kernel,125.9,0.0,7.46,0.57,0.01,12.9,59,290,fp64,20,5
+depth_stats_kernel,66.2,0.0,5.51,0.09,0.03,46.1,83,290,fp64,29,2
+upsample_kernel,34.7,32.9,0.00,4.12,8.23,2.67,949,981,memory,97,356
+gram_row_kernel,34.7,4.7,1.87,4.42,0.00,1.49,190,548,memory,35,127

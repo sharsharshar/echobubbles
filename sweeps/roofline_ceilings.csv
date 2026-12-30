@@ -1,0 +1,6 @@
+limit,measured,unit,gpu_clock_MHz
+FP32 multiply-add,17.19,TFLOP/s,2737
+FP64 multiply-add,0.29,TFLOP/s,2805
+gpu memory read,368,GB/s,2745
+L2 cache read (8 MB),1769,GB/s,2647
+L2 cache read (16 MB),1745,GB/s,2632

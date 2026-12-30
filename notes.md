@@ -112,6 +112,27 @@ both were on time again at the end of all five. the hiccups are what the separat
   passes gave 4.29 (detector tuned) and 4.10 (bigger first piece) right after, 4.49 and 4.27 in the morning. no restart in
   between, same power plan. what changed isn't known, so ms per frame can move by about 5% within a day.
 
+### detector in float32, re and im in one read (2026-12-30, 14:12)
+
+two small changes to the kernels. 8 passes of 3 s per version in alternating order, page-locked, acquisition 0
+(sweeps/dec28_to_now.csv has p95, p99, best and worst too):
+
+| | tracker in the loop | tracker in its own process |
+|---|---|---|
+| 12-28 (29724b8) | 4.45 | 4.32 |
+| bigger first piece | 4.18 | 3.99 |
+| detector in float32 | 4.00 | 3.85 |
+| **re and im in one read** | **3.81** | **3.66** |
+
+`check_pipeline.py live` right after: 3.87 and 3.67. a slow spell again: 12-28's version gave 4.27 and 4.13 then.
+
+- detections on the 40 scored acquisitions: the same in 9,595 of 9,600 frames, about one bubble different in the other five.
+  not scored again.
+- limits of the gpu, measured, in sweeps/roofline_ceilings.csv. sweeps/roofline.csv has every kernel from before these two
+  changes: beamforming is limited by arithmetic (25% of peak), the svd filter by memory (98%), the detector was by
+  float64. its bytes are what a kernel touches, not measured traffic.
+- tried, no gain: other tile shapes, beamforming on a second stream. the gpu's own sin and cos: 1 to 2% off the kernel, but moved 9% of positions by over 1 um.
+
 ### accuracy of every version, scored again (2026-12-30)
 
 question: do the scores come back too?
