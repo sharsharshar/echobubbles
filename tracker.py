@@ -6,6 +6,14 @@
 # two things it adds, both needed to steer beamforming from the tracks:
 #   update() says which track each detection went to
 #   live() gives where the tracks that can still be continued were last seen
+# TrackerProcess is the same tracker in a process of its own, so the pipeline doesn't wait for it
+
+import os
+import subprocess
+import sys
+import time
+from multiprocessing import Pipe
+from multiprocessing.connection import Connection
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -155,6 +163,12 @@ class Tracker:
         m = (self.ages < self.max_gap) & (self.lengths >= min_length)
         return self.pos_last[m], self.lengths[m], self.ids[m]
 
+    def seen(self):
+        # the bubbles in the frame just given to update(), (N, 8): track id, detections in it so far, x, y, z (mm),
+        # and its velocity in x, y, z (mm per frame, from the kalman filter)
+        m = self.ages == 0
+        return np.c_[self.ids[m], self.lengths[m], self.pos_last[m], self.states[m, 3:]]
+
     def finish(self):
         # end of the recording: close every track -> all tracks of at least min_length
         self.ages[:] = self.max_gap + 1
@@ -162,9 +176,55 @@ class Tracker:
         return self.done
 
 
-if __name__ == "__main__":
-    import time
+class TrackerProcess:
+    # update() hands the positions over and doesn't wait for their tracks. it returns the frames that got done since the
+    # last call, usually just the one before: a list of (frame number, Tracker.seen() of that frame).
+    # finish() waits for the rest -> all tracks, the same ones Tracker gives. after it, ready[k] is when frame k's
+    # tracks were done, on time.perf_counter()'s clock. takes Tracker's settings
+    def __init__(self, **settings):
+        self.conn, theirs = Pipe()
+        # a fresh python, not a fork (this one is using the gpu) and not multiprocessing's (it would run your script again)
+        self.process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", str(theirs.fileno())],
+                                        pass_fds=[theirs.fileno()], env={**os.environ, "OPENBLAS_NUM_THREADS": "1"})
+        theirs.close()
+        self.conn.send(settings)
+        self.conn.recv()  # it's up
+        self.ready = None
 
+    def update(self, dets):
+        out = []
+        while self.conn.poll():
+            out.append(self.conn.recv())
+        self.conn.send(np.empty((0, 3)) if dets is None else dets)
+        return out
+
+    def finish(self):
+        self.conn.send(None)
+        while (last := self.conn.recv())[0] != "end":  # frames nobody asked for any more
+            pass
+        _, tracks, self.ready = last
+        self.conn.close()
+        self.process.wait()
+        return tracks
+
+
+def serve(conn):
+    # the other end of TrackerProcess
+    tracker, ready = Tracker(**conn.recv()), []
+    conn.send("ready")
+    try:
+        while (dets := conn.recv()) is not None:
+            tracker.update(dets)
+            ready.append(time.perf_counter())
+            conn.send((tracker.frame, tracker.seen()))
+        conn.send(("end", tracker.finish(), np.array(ready)))
+    except (EOFError, ConnectionError):  # the pipeline is gone
+        pass
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["serve"]:
+    serve(Connection(int(sys.argv[2])))
+elif __name__ == "__main__":
     from ultratrace_ulm.tracking import kalman_tracking_3d
 
     from pipeline import *
@@ -186,6 +246,12 @@ if __name__ == "__main__":
             t.update(d)
             per_frame.append(time.perf_counter() - start)
         mine = t.finish()
+        own = TrackerProcess(gate=gate)
+        for d in dets:
+            own.update(d)
+        for a, b in zip(own.finish(), mine, strict=True):
+            assert np.array_equal(a["frames"], b["frames"]) and np.array_equal(a["positions"], b["positions"]) and a["id"] == b["id"]
+        assert len(own.ready) == len(dets)
         assert len(mine) == len(theirs), (len(mine), len(theirs))
         for a, b in zip(mine, theirs):  # both lists are in the order the tracks ended
             assert np.array_equal(a["frames"], b["frames"])
@@ -193,5 +259,6 @@ if __name__ == "__main__":
         n_tracks += len(mine)
     per_frame = np.array(per_frame[50:]) * 1e3
     print(f"{n_tracks} tracks on 2 acquisitions, same frames as their batch tracker, largest position difference {worst} mm")
+    print("TrackerProcess gives the same tracks as Tracker")
     print(f"(their tracker called with max_cost=10 instead of 10.0 gives {n_cut} tracks)")
     print(f"per frame: mean {per_frame.mean():.2f} ms, 99th pct {np.percentile(per_frame, 99):.2f} ms, slowest {per_frame.max():.2f} ms")

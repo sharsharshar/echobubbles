@@ -33,8 +33,9 @@ and returns `(N, 3)` positions in mm.
 
 `Pipeline.step_ahead` gives the same positions one call later and keeps up with more frames per second: it beamforms
 the new frame while finishing the one before. `Tracker.update` in `tracker.py` takes those positions and links them
-into tracks, frame by frame. Together they hold the recording's 222 fps on the laptop RTX 5060, as long as nothing
-else is keeping the machine busy. Best with frames in page-locked memory (`cupyx.empty_pinned`).
+into tracks, frame by frame. `TrackerProcess` does the same in a process of its own, so the pipeline doesn't wait for it.
+Each call returns the bubbles tracked in the frame before.
+Best with frames in page-locked memory (`cupyx.empty_pinned`).
 
 ## Comparing with the original repo
 

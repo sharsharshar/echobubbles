@@ -1,6 +1,8 @@
 # pipeline.py checked against the cpu chain, then timed
 #   python check_pipeline.py 2d   one plane: same detections as algo.py on the same images? tracks vs their pipeline (~3 min)
 #   python check_pipeline.py 3d   the default 13 planes: time per stage and end to end
+#   python check_pipeline.py live with tracking, frames in page-locked memory: as fast as possible, then at the scanner's rate (~3 min).
+#                                 "live 5" does the second part five times (~12 min). adds to sweeps/live.csv and live_paced.csv
 import sys
 import time
 
@@ -124,3 +126,64 @@ if "3d" in sys.argv:
             sp = np.array([speed(t) for t in tr])
             print(f"  their tracker on all frames: {len(tr)} tracks, median {np.median(sp):.1f} mm/s, {np.mean(sp < 1):.0%} stationary, {t_track / n_frames * 1e3:.2f} ms per frame")
     print(f"gpu memory: {cp.get_default_memory_pool().used_bytes() / 1e6:.0f} MB in use")
+
+if "live" in sys.argv:
+    # tracker in the loop or in its own process, step_ahead's pieces as they are or all the same size (as before 2026-12-30)
+    import csv
+
+    from tracker import Tracker, TrackerProcess
+
+    when, rows = time.strftime("%Y-%m-%d %H:%M"), {}
+    pin = cupyx.empty_pinned(iq_raw.shape, iq_raw.dtype)
+    pin[...] = iq_raw
+    warm, now = 240, time.perf_counter
+
+    def live(seconds, own_process, even=False, paced=False):
+        # -> ms from one frame's tracks to the next one's, ms from a frame existing to its tracks, number of tracks
+        p, t = Pipeline(), TrackerProcess() if own_process else Tracker()
+        if even:
+            p.pieces = [(len(p.zc) * k // 4, len(p.zc) * (k + 1) // 4) for k in range(4)]
+        ready, k, start = [], 0, now()
+        while k < warm or now() - start < seconds:
+            if k == warm:
+                start = now()
+            while paced and k > warm and now() < start + (k - warm) / fr:
+                pass
+            d = p.step_ahead(pin[k % n_frames])
+            if d is not None:  # the frame before this one
+                t.update(d)
+                ready.append(now())
+            k += 1
+        tracks = t.finish()
+        ready = np.array(t.ready if own_process else ready)
+        return np.diff(ready[warm:]) * 1e3, (ready[warm:] - start - np.arange(len(ready) - warm) / fr) * 1e3, len(tracks)
+
+    ways = {"even pieces, tracker in the loop": (False, True), "tracker in the loop": (False, False),
+            "even pieces, tracker in its own process": (True, True), "tracker in its own process": (True, False)}
+    ms = {name: [] for name in ways}
+    for r in range(4):  # every other round backwards, so heat and slow spells hit them alike
+        for name in list(ways)[::1 if r % 2 == 0 else -1]:
+            ms[name].append(live(4, *ways[name])[0])
+    print("\nas fast as possible, 4 passes of 4 s each")
+    for name, passes in ms.items():
+        m, every = [x.mean() for x in passes], np.concatenate(passes)
+        rows[name] = [f"{v:.2f}" for v in (np.mean(m), min(m), max(m))] + [f"{np.percentile(every, q):.1f}" for q in (95, 99)]
+        print(f"  {name:42s} {np.mean(m):.2f} ms per frame = {1e3 / np.mean(m):.0f} fps, passes {min(m):.2f} to {max(m):.2f}, "
+              f"95th pct {np.percentile(every, 95):.1f}, 99th {np.percentile(every, 99):.1f}")
+    runs = int(next((a for a in sys.argv[1:] if a.isdigit()), 1))
+    stats = lambda x: (np.mean(x), np.median(x), np.percentile(x, 95), np.percentile(x, 99), np.max(x))
+    paced, late = [], {"tracker in the loop": [], "tracker in its own process": []}
+    for r in range(runs):
+        for name in list(late)[::1 if r % 2 == 0 else -1]:
+            late[name].append(live(60, *ways[name], paced=True)[1])
+            paced.append([when, name, r + 1, 60, *(f"{v:.1f}" for v in (*stats(late[name][-1]), np.median(late[name][-1][-222:])))])
+    print(f"\nframes at {fr:.0f} per second for 60 s, ms from a frame to its tracks, {runs} runs each")
+    for name, x in late.items():
+        mean, median, p95, p99, worst = stats(np.concatenate(x))
+        m, ends = [y.mean() for y in x], [np.median(y[-222:]) for y in x]
+        print(f"  {name:28s} mean {mean:.1f}, runs {min(m):.1f} to {max(m):.1f} | median {median:.1f} | 95th pct {p95:.1f} | 99th {p99:.1f} | worst {worst:.0f}, "
+              f"runs {min(y.max() for y in x):.0f} to {max(y.max() for y in x):.0f} | at the end {min(ends):.1f} to {max(ends):.1f}")
+        paced.append([when, name, "all", 60 * runs, *(f"{v:.1f}" for v in (mean, median, p95, p99, worst)), ""])
+    for path, new in (("sweeps/live.csv", [[when, name, *r] for name, r in rows.items()]), ("sweeps/live_paced.csv", paced)):
+        with open(path, "a", newline="") as file:
+            csv.writer(file, lineterminator="\n").writerows(new)
