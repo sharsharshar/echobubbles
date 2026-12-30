@@ -1,0 +1,33 @@
+commit,version,acquisitions,min_track_length,found,near,tracks,logged_found,logged_near,logged_tracks,logged_with_int_max_cost,frames_identical_in_two_runs
+4c87572,"25 slices, refined",four,5,63.7,71.4,860,,,,,960 of 960
+87ded4b,25 slices,four,5,63.2,71.6,855,63,72,854,,960 of 960
+87ded4b,13 slices,four,5,61.7,75.2,740,62,75,728,yes,960 of 960
+ab42410,end of the first round,four,5,61.7,75.1,741,61.7,75.1,741,,9600 of 9600
+ab42410,end of the first round,four,7,51.2,82.3,412,52,82,,yes,
+ab42410,end of the first round,four,10,39.5,89.3,213,42,88,,yes,
+ab42410,end of the first round,four,14,29.4,93.8,117,32,93,,yes,
+ab42410,end of the first round,thirty,5,60.6,72.4,4784,60.6,72.4,4784,,9600 of 9600
+ab42410,end of the first round,six,5,53.8,72.3,850,54,72,850,,9600 of 9600
+ab42410,+ every 2nd element,four,5,52.2,80.1,580,53,80,583,yes,960 of 960
+ab42410,+ 0.6 mm grid,four,5,43.0,82.3,475,44,82,480,yes,960 of 960
+ab42410,+ both,four,5,35.0,87.2,355,36,87,348,yes,960 of 960
+ab42410,"+ both, 9 slices",four,5,30.3,87.8,295,31,88,285,yes,960 of 960
+ab42410,"+ both, 9 slices, 2 angles",four,5,21.8,86.3,224,22,86,228,yes,960 of 960
+73da188,matrix from 1 in 16 points,four,5,61.7,75.4,740,61.7,75.4,740,,9600 of 9600
+73da188,matrix from 1 in 16 points,thirty,5,61.0,72.6,4847,61.0,72.6,4847,,9600 of 9600
+73da188,matrix from 1 in 16 points,six,5,54.0,72.7,853,54,73,853,,9600 of 9600
+73da188,new beamforming kernel,four,5,61.9,74.4,751,61.9,74.4,751,,9600 of 9600
+73da188,new beamforming kernel,thirty,5,61.8,71.8,4983,61.8,71.8,4983,,9600 of 9600
+73da188,new beamforming kernel,six,5,55.5,71.4,905,56,71,905,,9600 of 9600
+73da188,threshold every 4th frame,four,5,62.0,74.4,755,62.0,74.4,755,,9600 of 9600
+73da188,threshold every 4th frame,thirty,5,61.7,71.7,4983,61.7,71.7,4983,,9600 of 9600
+73da188,threshold every 4th frame,six,5,55.5,71.0,911,55,71,911,,9600 of 9600
+7e6b48f,"adaptive filter, background per depth",four,5,59.7,72.7,751,59.7,72.7,751,,9600 of 9600
+7e6b48f,"adaptive filter, background per depth",thirty,5,62.5,71.4,5182,62.5,71.4,5182,,9600 of 9600
+7e6b48f,"adaptive filter, background per depth",six,5,56.8,66.7,967,57,67,967,,9600 of 9600
+29724b8,detector tuned,four,5,60.2,71.7,785,60.2,71.7,785,,9600 of 9600
+29724b8,detector tuned,thirty,5,63.1,69.5,5500,63.1,69.5,5500,,9600 of 9600
+29724b8,detector tuned,six,5,57.0,64.7,1043,57,65,1043,,9600 of 9600
+working tree,bigger first piece,four,5,60.2,71.7,785,,,,,9600 of 9600
+working tree,bigger first piece,thirty,5,63.1,69.5,5500,,,,,9600 of 9600
+working tree,bigger first piece,six,5,57.0,64.7,1043,,,,,9600 of 9600

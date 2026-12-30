@@ -21,4 +21,6 @@ step,date,change,ms_per_frame,fps,slices,fine_patch,tracker,frames_in,note,log_l
 20,2026-12-28,tracking added,4.47,224,13,no,yes,page-locked,,second:9553
 21,2026-12-28,"threshold every 4th frame, beamforming in four pieces",3.81,262,13,no,yes,page-locked,,second:9622
 22,2026-12-28,"filter adapts to motion, background per depth",4.32,231,13,no,yes,page-locked,4.20 without it in the same run,second:10896
-23,2026-12-28,detector tuned (what we have now),4.27,234,13,no,yes,page-locked,,second:12055
+23,2026-12-28,detector tuned,4.27,234,13,no,yes,page-locked,,second:12055
+24,2026-12-30,first beamforming piece bigger,4.04,248,13,no,yes,page-locked,4.26 without it in the same run,sweeps/live.csv
+25,2026-12-30,tracker in its own process (what we have now),3.87,258,13,no,yes,page-locked,same run as the row above,sweeps/live.csv

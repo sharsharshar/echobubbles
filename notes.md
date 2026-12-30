@@ -18,7 +18,112 @@ the other stages and runs are in sweeps/speed.csv, copied from the chat logs. co
 3 times slower in some. scaled to 25 planes the numpy pipeline is about 66 s per frame from this run, 194 s from the
 slowest one. the script is bench_gpu.py at commit 4c87572, with the numpy and cupy versions.
 
-sweeps/timeline.csv is the whole pipeline's ms per frame after each change, from the first cpu version to now.
+sweeps/timeline.csv is the whole pipeline's ms per frame after each change, from the first cpu version to now. each is
+one run as logged at the time. for numbers to quote use the next section.
+
+## every committed version, timed again (2026-12-30)
+
+question: the timeline's numbers are single runs, and 4.27 ms didn't come back. which ones hold?
+
+answer: all within 5% except "threshold every 4th frame" (3.81 then, 4.13 now) and "detector tuned" (4.27 then, 4.49
+now). 4.27 was one of the two fastest of nine passes that day: the others were 4.30 to 5.57, all nine average 4.64.
+
+10 passes of 5 s each, one per round, every other round in reverse order. acquisition 0 on a loop, plugged in, windows
+on its balanced plan, omen mode not noted. ms per frame:
+
+| commit | version | mean | passes | p95 | p99 | first logged |
+|---|---|---|---|---|---|---|
+| 4c87572 | fixed-size fft for the threshold | 22.67 | 22.08 to 23.17 | 27.17 | 29.11 | 23.80 |
+| 87ded4b | polynomial sin and cos | 14.40 | 14.10 to 14.77 | 18.11 | 19.44 | 13.76 |
+| 87ded4b | 13 slices | 9.77 | 9.51 to 10.25 | 13.65 | 14.95 | 9.49 |
+| 87ded4b | detection in triton | 9.17 | 8.99 to 9.54 | 11.62 | 12.62 | 9.11 |
+| ab42410 | end of the first round | 7.16 | 6.93 to 7.72 | 8.69 | 9.54 | 6.89 |
+| 73da188 | one cpu thread, matrix from 1 in 16 points | 6.22 | 5.90 to 6.43 | 7.39 | 8.08 | 6.09 |
+| 73da188 | step_ahead | 5.48 | 5.39 to 5.55 | 6.28 | 7.16 | 5.59 |
+| 73da188 | new beamforming kernel | 4.39 | 4.32 to 4.50 | 5.46 | 6.23 | 4.40 |
+| 73da188 | page-locked memory | 4.27 | 4.23 to 4.31 | 5.08 | 5.82 | 4.10 |
+| 73da188 | tracking (on from here) | 4.43 | 4.31 to 4.53 | 5.52 | 6.32 | 4.47 |
+| 73da188 | threshold every 4th frame | 4.13 | 4.05 to 4.21 | 5.46 | 6.42 | 3.81 |
+| 7e6b48f | adaptive filter, background per depth | 4.41 | 4.32 to 4.54 | 5.81 | 6.74 | 4.32 |
+| 29724b8 | detector tuned | 4.49 | 4.38 to 4.56 | 6.04 | 7.08 | 4.27 |
+| be338ec | bigger first piece | 4.27 | 4.18 to 4.37 | 5.89 | 6.98 | |
+
+"bigger first piece": `step_ahead` beamforms the next frame in four pieces, and the gpu ran out of work while the cpu
+did the svd weights. the first piece is 40% of the rows now, not 25%. same detections in every frame. less idle
+time is the smaller part of the gain, the beamforming itself also takes the gpu less time. why isn't known: all three cuts
+below come to the same 20 rows of tiles. average and range of six repeats, separate tracker:
+
+| cuts, of 77 rows | ms per frame | beamforming on the gpu | gpu idle |
+|---|---|---|---|
+| 19 38 57 (before) | 4.16 (4.08 to 4.28) | 2.41 (2.41 to 2.42) | 0.79 (0.67 to 0.96) |
+| 20 40 60 | 4.08 (3.94 to 4.42) | 2.32 (2.31 to 2.33) | 0.80 (0.70 to 0.95) |
+| 32 48 60 (now) | 3.91 (3.82 to 4.01) | 2.26 (2.25 to 2.27) | 0.71 (0.62 to 0.88) |
+
+gpu timelines in traces/, open them in ui.perfetto.dev: 7 is `step`, 5 `step_ahead` with the old cuts, 6 with the new ones.
+seven recordings of each in turn, the median one kept. 3 and 4 are from the morning, when the laptop was slower, so don't
+compare those with 5 to 7. recording slows it down, don't take times from them.
+
+one slice, same rounds: numpy 2,729 ms (2,631 to 2,922), cupy with `np` swapped for `cp` 2,083 (1,879 to 2,722), cupy
+vectorized 59.4 (58.5 to 61.5), triton simple 1.28 (1.25 to 1.33), triton fast 0.95 (0.92 to 0.96).
+
+at 222.43 frames per second for 60 s, how late the tracks are, five runs each:
+
+| | typical, per run | worst, per run |
+|---|---|---|
+| detector tuned | 45 to 547 ms | 110 to 1,047 ms, behind at the end of all five |
+| bigger first piece | 9, 9, 9, 14, 41 ms | 32 to 86 ms in four, 1,292 in the fifth, which ended 0.7 s behind |
+
+so the average fits in 4.5 ms in 10 of 10 passes, and keeping up for a minute worked in 4 of 5. 30% of single frames
+take longer than 4.5 ms.
+
+- the script behind 4.27 again, two passes as then, three times per version, in unleashed mode: detector tuned 4.52
+  (4.46 to 4.56), bigger first piece 4.35 (4.29 to 4.45). with the tracker in its own process 4.37 and 4.11. that
+  row was 4.13 on 12-28, so the whole run was about 6% quicker then, not just one pass. why isn't known.
+- the steps that were never committed can't be run again: 33.57, 26.32, 21.09, 20.19, 17.00, 8.28 and 7.77 in the
+  timeline. 7.24 is ab42410 with `exact_gram=True`, 7.71 now.
+- `python bench_versions.py` does all of this again (about 40 minutes). sweeps/rerun.csv, sweeps/rerun_paced.csv, and
+  every frame's time in sweeps/rerun_frames.npz.
+
+### the tracker in its own process, and the laptop back to its old speed (2026-12-30, 12:20)
+
+`TrackerProcess` in tracker.py. same tracks as `Tracker`, handing it a frame takes 0.03 ms. each call gives back the
+bubbles tracked in the frame before (id, detections so far, position, velocity), so it works live. page-locked, acquisition 0, 4
+passes of 4 s each in alternating order (`python check_pipeline.py live`, every run of it is in sweeps/live.csv):
+
+| | ms per frame | passes | p95 | p99 |
+|---|---|---|---|---|
+| even pieces, tracker in the loop | 4.26 | 4.15 to 4.35 | 5.4 | 6.5 |
+| bigger first piece, tracker in the loop | 4.04 | 3.95 to 4.07 | 5.3 | 6.2 |
+| even pieces, tracker in its own process | 4.13 | 4.07 to 4.18 | 5.3 | 5.8 |
+| **bigger first piece, tracker in its own process** | **3.87** | 3.83 to 3.92 | 5.0 | 5.8 |
+
+three more runs that hour: 3.95, 3.96 and 3.99 in the loop, 3.79, 3.83 and 3.77 in its own process.
+
+at 222.43 per second, ms from a frame to its tracks, five runs of 60 s each in alternating order (`live 5`, sweeps/live_paced.csv):
+
+| | mean | runs | median | p95 | p99 | worst, per run |
+|---|---|---|---|---|---|---|
+| tracker in the loop | 29.9 | 8.8 to 96.0 | 8.3 | 251 | 376 | 30 to 445 |
+| **tracker in its own process** | **9.1** | 8.4 to 10.9 | 8.4 | 10.1 | 23.3 | 18 to 111 |
+
+both were on time again at the end of all five. the hiccups are what the separate process makes shorter.
+
+- the first and third row are 12-28's 4.27 and 4.13 again. it's the laptop, not the new test: `bench_versions.py`'s own
+  passes gave 4.29 (detector tuned) and 4.10 (bigger first piece) right after, 4.49 and 4.27 in the morning. no restart in
+  between, same power plan. what changed isn't known, so ms per frame can move by about 5% within a day.
+
+### accuracy of every version, scored again (2026-12-30)
+
+question: do the scores come back too?
+
+answer: yes, exactly. 15 setups on up to 40 acquisitions, everything run twice: the detections are identical both times in
+every frame. every score logged with `max_cost=10.0` comes back to the last digit, tracks included, except 25 slices (855
+tracks, was 854). "bigger first piece" gives the detections of "detector tuned" in 9,600 of 9,600 frames.
+
+- the rows of tables 2 and 3 below that were only logged with `max_cost=10` move by up to 1.0 point in table 2 and 2.6 in
+  table 3 with 10.0. the order stays the same.
+- `python bench_accuracy.py`, results in sweeps/rerun_accuracy.csv. took 24 minutes with the versions split over three
+  processes. one of them stopped because the gpu couldn't be used for a moment (wsl), and was started again.
 
 ## the reduced pipeline (shelved 2026-12-07)
 
@@ -429,7 +534,7 @@ speed with this, page-locked, on a quiet machine:
 
 an hour earlier the same code with the tracker inside took 4.75 ms and was up to 3 s late after a minute, and the
 commit before it was slow too (4.49). so 5 to 8% to spare when nothing else runs, none when something does. the
-separate process was a test, it's not in the repo.
+separate process was a test then, it's `TrackerProcess` since 2026-12-30.
 
 to run it again: plant bubbles as in the high-motion section, seeds `default_rng(5000 + acquisition)` for the 16 and
 8000 for the 20. run `Pipeline(depth_mm=2, knee_scale=1)` ("before") with one setting changed, with and without the
@@ -475,8 +580,7 @@ so it trades tracks for being on time. fine for riding out a hiccup, not for a m
 
 to do before going live:
 - the rule above, and a count of how often it kicks in.
-- the tracker in its own process, together with whatever uses the tracks.
-- `Tracker.done` keeps every finished track for good. a live program has to hand them on and clear it.
+- `Tracker.done` keeps every finished track for good, in `TrackerProcess` too. a live program has to hand them on and clear it.
 - run this again on the machine it will live on, with the real other algorithm.
 
 ## going through the code for speed we missed (2026-12-28)
