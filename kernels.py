@@ -373,8 +373,15 @@ def das_triton(iq_frame, pts, t_tx, block=128, fast=True, warps=2, skip=True, ge
 
 # beamforming the pipeline's coarse grid. same sum as das_kernel, about a third quicker than das_kernel_fast:
 #   the samples come 2x upsampled, so a read takes the nearest one instead of interpolating between two
+#   re and im of a sample are read together
 #   planes y and -y are done together. row r is as far from one as row n_rows - 1 - r is from the other, so
 #   distance, taper and phase are worked out once for both
+
+@triton.jit
+def two_floats(v):
+    # complex64 read as one int64 -> re, im
+    return v.to(tl.int32).to(tl.float32, bitcast=True), (v >> 32).to(tl.int32).to(tl.float32, bitcast=True)
+
 
 @triton.jit
 def upsample_kernel(ch_ptr, wts_ptr, out_ptr, n_values, n_samples, BLOCK: tl.constexpr, TAPS: tl.constexpr):
@@ -402,6 +409,7 @@ def das_grid_kernel(ch_ptr, x_ptr, y_ptr, z_ptr, row_y_ptr, ttx_ptr, out_ptr, z_
                     n_rows, n_el, n_samples, c, fs, f0, t0, f_number, x_first, pitch_x,
                     TZ: tl.constexpr, TX: tl.constexpr, N_ANG: tl.constexpr, HALF: tl.constexpr):
     # one program: a tile of TZ x TX points in plane q, and the same tile in its mirror plane m
+    # ch comes in as int64, so re and im are one read
     # everything named q_ / m_ belongs to one of the two planes, the rest is shared. HALF = n_rows // 2
     q = tl.program_id(0)
     m = n_y - 1 - q
@@ -480,13 +488,13 @@ def das_grid_kernel(ch_ptr, x_ptr, y_ptr, z_ptr, row_y_ptr, ttx_ptr, out_ptr, z_
                 away = (dist * values_per_m)[None, :]
 
                 i = tl.minimum((q_first + away).to(tl.int32), last)
-                at = 2 * ((lines + row * n_el + e) * (last + 1) + i)
-                s_re, s_im = tl.load(ch_ptr + at), tl.load(ch_ptr + at + 1)
+                at = (lines + row * n_el + e) * (last + 1) + i
+                s_re, s_im = two_floats(tl.load(ch_ptr + at))
                 q_re += s_re * co - s_im * si
                 q_im += s_re * si + s_im * co
                 i = tl.minimum((m_first + away).to(tl.int32), last)
-                at = 2 * ((lines + (n_rows - 1 - row) * n_el + e) * (last + 1) + i)
-                s_re, s_im = tl.load(ch_ptr + at), tl.load(ch_ptr + at + 1)
+                at = (lines + (n_rows - 1 - row) * n_el + e) * (last + 1) + i
+                s_re, s_im = two_floats(tl.load(ch_ptr + at))
                 m_re += s_re * co - s_im * si
                 m_im += s_re * si + s_im * co
 
@@ -526,7 +534,7 @@ def das_grid_triton(ch2, x, y, z, t_tx, out, geom, z_from, z_to, tz=4, tx=16, wa
     n_x, n_y = len(x), len(y)
     t = torch.from_dlpack
     das_grid_kernel[((n_y + 1) // 2, triton.cdiv(z_to - z_from, tz) * triton.cdiv(n_x, tx))](
-        as_floats(ch2), t(x), t(y), t(z), t(row_y), t(t_tx), as_floats(out), z_from, z_to, n_x, n_y, len(out), rows, els,
+        t(ch2.view(cp.int64)), t(x), t(y), t(z), t(row_y), t(t_tx), as_floats(out), z_from, z_to, n_x, n_y, len(out), rows, els,
         ch2.shape[-1] // 2, C, FS, F0, T0, F_NUMBER, x_first, pitch, TZ=tz, TX=tx, N_ANG=len(ch2), HALF=rows // 2, num_warps=warps)
 
 
