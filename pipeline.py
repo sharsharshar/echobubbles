@@ -137,8 +137,10 @@ class Pipeline:
         self.count = 0
 
         # step_ahead: the frame being beamformed ahead, in four pieces because finish() waits for the gpu four times.
+        # the first is the biggest, it has to last while the cpu works out the svd weights. cut at whole tiles (4 rows).
         # the last one keeps the gpu busy after we return, while the caller does something with the positions
-        self.pieces = [(len(self.zc) * k // 4, len(self.zc) * (k + 1) // 4) for k in range(4)]
+        cuts = [0, *(4 * round(len(self.zc) * share / 4) for share in (0.4, 0.6, 0.8)), len(self.zc)]
+        self.pieces = list(zip(cuts[:-1], cuts[1:]))
         self.ahead, self.todo = None, []
 
         # detector sizes are in fine-grid pixels (sigma 1, min distance 2), scaled to the coarse grid
