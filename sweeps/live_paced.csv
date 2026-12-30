@@ -25,3 +25,7 @@ when,version,run,seconds,mean_ms_late,median,p95,p99,worst,at_the_end,best
 2026-12-30 14:12,tracker in its own process,1,60,8.2,8.1,9.4,10.2,15.3,7.9,6.6
 2026-12-30 14:12,tracker in the loop,all,60,8.4,7.8,10.2,23.1,38.3,,6.5
 2026-12-30 14:12,tracker in its own process,all,60,8.2,8.1,9.4,10.2,15.3,,6.6
+2026-12-30 14:59,tracker in the loop,1,60,8.0,7.6,9.3,16.1,22.3,7.6,6.4
+2026-12-30 14:59,tracker in its own process,1,60,8.0,7.8,9.1,10.0,13.2,8.0,6.5
+2026-12-30 14:59,tracker in the loop,all,60,8.0,7.6,9.3,16.1,22.3,,6.4
+2026-12-30 14:59,tracker in its own process,all,60,8.0,7.8,9.1,10.0,13.2,,6.5

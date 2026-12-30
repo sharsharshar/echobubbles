@@ -78,10 +78,12 @@ take longer than 4.5 ms.
 
 - the script behind 4.27 again, two passes as then, three times per version, in unleashed mode: detector tuned 4.52
   (4.46 to 4.56), bigger first piece 4.35 (4.29 to 4.45). with the tracker in its own process 4.37 and 4.11. that
-  row was 4.13 on 12-28, so the whole run was about 6% quicker then, not just one pass. why isn't known.
+  row was 4.13 on 12-28, so the whole run was about 6% quicker then, not just one pass. most likely heat, see
+  "why the same code changes speed".
 - the steps that were never committed can't be run again: 33.57, 26.32, 21.09, 20.19, 17.00, 8.28 and 7.77 in the
   timeline. 7.24 is ab42410 with `exact_gram=True`, 7.71 now.
-- `python bench_versions.py` does all of this again (about 40 minutes). sweeps/rerun.csv, sweeps/rerun_paced.csv, and
+- `python bench_versions.py` does all of this again (took 40 minutes, about 1.5 hours now that it cools
+  down before every pass). sweeps/rerun.csv, sweeps/rerun_paced.csv, and
   every frame's time in sweeps/rerun_frames.npz.
 
 ### the tracker in its own process, and the laptop back to its old speed (2026-12-30, 12:20)
@@ -110,7 +112,7 @@ both were on time again at the end of all five. the hiccups are what the separat
 
 - the first and third row are 12-28's 4.27 and 4.13 again. it's the laptop, not the new test: `bench_versions.py`'s own
   passes gave 4.29 (detector tuned) and 4.10 (bigger first piece) right after, 4.49 and 4.27 in the morning. no restart in
-  between, same power plan. what changed isn't known, so ms per frame can move by about 5% within a day.
+  between, same power plan. most likely heat, see "why the same code changes speed".
 
 ### detector in float32, re and im in one read (2026-12-30, 14:12)
 
@@ -124,7 +126,7 @@ two small changes to the kernels. 8 passes of 3 s per version in alternating ord
 | detector in float32 | 4.00 | 3.85 |
 | **re and im in one read** | **3.81** | **3.66** |
 
-`check_pipeline.py live` right after: 3.87 and 3.67. a slow spell again: 12-28's version gave 4.27 and 4.13 then.
+`check_pipeline.py live` right after: 3.87 and 3.67. the laptop was warm: 12-28's version gave 4.27 and 4.13 then.
 
 - detections on the 40 scored acquisitions: the same in 9,595 of 9,600 frames, about one bubble different in the other five.
   not scored again.
@@ -132,6 +134,35 @@ two small changes to the kernels. 8 passes of 3 s per version in alternating ord
   changes: beamforming is limited by arithmetic (25% of peak), the svd filter by memory (98%), the detector was by
   float64. its bytes are what a kernel touches, not measured traffic.
 - tried, no gain: other tile shapes, beamforming on a second stream. the gpu's own sin and cos: 1 to 2% off the kernel, but moved 9% of positions by over 1 um.
+
+### why the same code changes speed (2026-12-30, 14:59)
+
+question: 12-28's version gives 4.27 one time and 4.45 to 4.52 another. why?
+
+answer: mostly heat. the slow numbers came during or after long runs. fans at max, 12-28's version, tracker in the loop:
+
+| laptop | ms per frame |
+|---|---|
+| rested | 4.09, 4.13 |
+| right after 3 minutes of load (gpu 67 C) | 4.29, 4.28 |
+| 30 s later | 4.17 |
+| 75 s after that | 4.27 |
+
+- so not only heat, as the last row shows. a single set of passes is good to about 0.1 ms.
+- the gpu's clock hardly moves (2,550 MHz), the cpu's boost falls. the gpu waits for python a lot, so probably that.
+- the temperature wasn't logged in the slow runs before this, so for those it's a guess.
+
+`check_pipeline.py live` and `bench_versions.py` now let the gpu cool to 40 C (10 to 30 s) before every pass. three sessions
+in half an hour, ms per frame:
+
+| | session 1 | session 2 | `live` |
+|---|---|---|---|
+| 12-28 (29724b8), tracker in the loop | 4.14 | 4.15 | |
+| 12-28, tracker in its own process | 4.06 | 4.09 | |
+| 9abea27, tracker in the loop | 3.68 | 3.61 | 3.62 |
+| **9abea27, tracker in its own process** | **3.48** | **3.45** | **3.48** |
+
+only compare numbers that were taken this way with each other. a real scan runs without breaks, so add about 4% for that.
 
 ### accuracy of every version, scored again (2026-12-30)
 

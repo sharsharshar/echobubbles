@@ -1,7 +1,8 @@
 # every version of the pipeline that's in git, timed again under the same conditions
 #   python bench_versions.py            10 rounds, writes sweeps/rerun.csv, sweeps/rerun_paced.csv and sweeps/rerun_frames.npz
 #   python bench_versions.py 1 1 5      quick: 1 round, 1 s per version, 5 s paced
-# each round goes through all versions once, every other round backwards, so heat and slow spells hit them alike.
+# each round goes through all versions once, every other round backwards, so slow spells hit them alike, and the laptop
+# cools down before every pass. that takes longer than the passes: count on 1.5 hours for the 10 rounds.
 # a frame's time = from one frame's positions (tracks, where tracking is on) to the next one's, so it counts everything.
 # acquisition 0 on a loop, after 240 frames of warm-up. steps that were never committed can't be run again.
 
@@ -37,6 +38,24 @@ VERSIONS = [
 PACED = ["29724b8", NOW]  # also fed at the recording's frame rate
 
 
+def gpu_temp():
+    for smi in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"]:
+        try:
+            return float(subprocess.run([smi, "--query-gpu=temperature.gpu", "--format=csv,noheader"], capture_output=True, text=True).stdout)
+        except (FileNotFoundError, ValueError):
+            pass
+    return float("nan")
+
+
+def cool(limit=40, least=10, most=30):
+    # a warm laptop is about 4% slower, so every pass starts rested. -> gpu temperature it starts at
+    time.sleep(least)
+    start = time.perf_counter()
+    while gpu_temp() > limit and time.perf_counter() - start < most - least:
+        time.sleep(1)
+    return gpu_temp()
+
+
 def child(commit, seconds, paced_seconds):
     sys.path.insert(0, os.getcwd())  # this version's files, not the ones next to this script
     import cupyx
@@ -64,6 +83,7 @@ def child(commit, seconds, paced_seconds):
 
     for c, name, kw, how, _ in VERSIONS:
         if c == commit:
+            cool()
             one, at = start(kw, **how), [time.perf_counter()]
             while at[-1] - at[0] < seconds or len(at) <= 200:
                 one(len(at) - 1)
