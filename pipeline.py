@@ -147,11 +147,12 @@ class Pipeline:
         sigma, self.min_distance = 1 / step, max(1, round(2 / step))
         taps = np.arange(-int(4 * sigma + 0.5), int(4 * sigma + 0.5) + 1)
         wts = np.exp(-0.5 * (taps / sigma) ** 2)
-        self.smooth_wts = cp.asarray(wts / wts.sum())
+        self.smooth_wts = cp.asarray(wts / wts.sum(), dtype=cp.float32)
         # row i: how much every depth counts towards the background at depth i
         rows = np.eye(len(self.zc))
         self.depth_mix = cp.asarray(np.ones_like(rows) if depth_mm is None else
-                                    gaussian_filter1d(rows, depth_mm * 1e-3 / (self.zc[1] - self.zc[0]), axis=0))
+                                    gaussian_filter1d(rows, depth_mm * 1e-3 / (self.zc[1] - self.zc[0]), axis=0),
+                                    dtype=cp.float32)
         self.pool, self.pool_sizes = None, deque()
         self.sm, self.first = None, True
         self.times = {}
@@ -200,11 +201,11 @@ class Pipeline:
         # algo.detect for one frame. mag (Y, Zc, Xc) gpu -> peak indices (N, 3) numpy, as (y, z, x)
         if self.sm is None:
             self.sm = cp.empty_like(mag)
-            self.partial = cp.empty((*mag.shape[:2], 3), dtype=cp.float64)
-            self.stats_state, self.stats = cp.zeros((2, *mag.shape[:2])), cp.empty((2, *mag.shape[:2]))
+            self.partial = cp.empty((*mag.shape[:2], 3), dtype=cp.float32)
+            self.stats_state, self.stats = [cp.zeros((2, *mag.shape[:2]), dtype=cp.float32) for _ in range(2)]
             self.n_peaks = cp.zeros(1, dtype=cp.int32)
-            self.alphas = cp.array([1.0]), cp.array([self.alpha])  # first frame, later frames
-            self.peak_idx, self.peak_z = cp.empty(mag.size, dtype=cp.int32), cp.empty(mag.size, dtype=cp.float64)
+            self.alphas = [cp.array([a], dtype=cp.float32) for a in (1.0, self.alpha)]  # first frame, later frames
+            self.peak_idx, self.peak_z = cp.empty(mag.size, dtype=cp.int32), cp.empty(mag.size, dtype=cp.float32)
         smooth_partial_triton(mag, self.smooth_wts, self.sm, self.partial)
         depth_stats_triton(self.partial, self.depth_mix, self.stats_state, self.stats, self.alphas[0 if self.first else 1])
         self.first = False

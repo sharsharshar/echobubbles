@@ -78,31 +78,30 @@ def apply_weights_triton(window, w, block=1024):
     return out
 
 
-# detection, volumes are (Y, Z, X) flat
+# detection, volumes are (Y, Z, X) flat. all in float32: float64 took 9x as long and changed 5 frames in 9,600, by about one bubble each
 
 @triton.jit
 def smooth_stats_kernel(mag_ptr, wts_ptr, out_ptr, stats_ptr, n_z, n_x, radius, BLOCK: tl.constexpr):
-    # gaussian smoothing within a plane the way scipy does it (z then x, float32 in between, mirrored edges),
+    # gaussian smoothing within a plane the way scipy does it (z then x, mirrored edges),
     # plus the row's sum, sum of squares and count of nonzero pixels. one program per row (one plane, one depth)
     y = tl.program_id(0)
     iz = tl.program_id(1)
     ix = tl.arange(0, BLOCK)
     mask = ix < n_x
-    acc = tl.zeros([BLOCK], dtype=tl.float64)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
     for dx in range(2 * radius + 1):
         jx = ix + dx - radius
         jx = tl.where(jx < 0, -jx - 1, jx)
         jx = tl.where(jx >= n_x, 2 * n_x - 1 - jx, jx)
-        along_z = tl.zeros([BLOCK], dtype=tl.float64)
+        along_z = tl.zeros([BLOCK], dtype=tl.float32)
         for dz in range(2 * radius + 1):
             jz = iz + dz - radius
             jz = tl.where(jz < 0, -jz - 1, jz)
             jz = tl.where(jz >= n_z, 2 * n_z - 1 - jz, jz)
-            along_z += tl.load(wts_ptr + dz) * tl.load(mag_ptr + (y * n_z + jz) * n_x + jx, mask=mask, other=0.0).to(tl.float64)
-        acc += tl.load(wts_ptr + dx) * along_z.to(tl.float32).to(tl.float64)
-    sm = acc.to(tl.float32)
-    tl.store(out_ptr + (y * n_z + iz) * n_x + ix, sm, mask=mask)
-    v = tl.where(mask, sm.to(tl.float64), 0.0)
+            along_z += tl.load(wts_ptr + dz) * tl.load(mag_ptr + (y * n_z + jz) * n_x + jx, mask=mask, other=0.0)
+        acc += tl.load(wts_ptr + dx) * along_z
+    tl.store(out_ptr + (y * n_z + iz) * n_x + ix, acc, mask=mask)
+    v = tl.where(mask, acc, 0.0)
     at = 3 * (y * n_z + iz)
     tl.store(stats_ptr + at, tl.sum(v, axis=0))
     tl.store(stats_ptr + at + 1, tl.sum(v * v, axis=0))
@@ -113,7 +112,6 @@ def smooth_stats_kernel(mag_ptr, wts_ptr, out_ptr, stats_ptr, n_z, n_x, radius, 
 def depth_stats_kernel(partial_ptr, mix_ptr, state_ptr, out_ptr, alpha_ptr, n_y, n_z, SLOTS: tl.constexpr):
     # one program per plane and depth: running mean and mean square (state), mean and 1 / std out
     # mix (n_z, n_z): how much every row counts towards the background at this depth
-    # alpha comes in as a float64 array, triton passes python floats as float32
     y = tl.program_id(0)
     iz = tl.program_id(1)
     alpha = tl.load(alpha_ptr)
@@ -143,8 +141,8 @@ def peak_list_kernel(sm_ptr, stats_ptr, count_ptr, idx_ptr, z_ptr, n_y, n_z, n_x
     iy = offs // (n_z * n_x)
     iz = (offs // n_x) % n_z
     ix = offs % n_x
-    best = tl.full([BLOCK], -1.0e300, dtype=tl.float64)
-    own = tl.zeros([BLOCK], dtype=tl.float64)
+    best = tl.full([BLOCK], -1.0e30, dtype=tl.float32)
+    own = tl.zeros([BLOCK], dtype=tl.float32)
     for dy in range(2 * reach + 1):
         jy = iy + dy - reach
         in_y = mask & (jy >= 0) & (jy < n_y)
@@ -156,8 +154,8 @@ def peak_list_kernel(sm_ptr, stats_ptr, count_ptr, idx_ptr, z_ptr, n_y, n_z, n_x
             for dx in range(2 * reach + 1):
                 jx = ix + dx - reach
                 inside = in_yz & (jx >= 0) & (jx < n_x)
-                z = (tl.load(sm_ptr + (jy * n_z + jz) * n_x + jx, mask=inside, other=0.0).to(tl.float64) - mean) * inv_std
-                best = tl.maximum(best, tl.where(inside, z, -1.0e300))
+                z = (tl.load(sm_ptr + (jy * n_z + jz) * n_x + jx, mask=inside, other=0.0) - mean) * inv_std
+                best = tl.maximum(best, tl.where(inside, z, -1.0e30))
                 # own z from this same line, so the comparison below is like with like
                 own = tl.where((dy == reach) & (dz == reach) & (dx == reach), z, own)
     is_peak = mask & (own >= best) & (own > 2.0)
@@ -169,21 +167,21 @@ def peak_list_kernel(sm_ptr, stats_ptr, count_ptr, idx_ptr, z_ptr, n_y, n_z, n_x
 
 
 def smooth_partial_triton(mag, wts, out, partial):
-    # mag, out (Y, Z, X) float32, partial (Y, Z, 3) float64
+    # mag, out (Y, Z, X), partial (Y, Z, 3), all float32
     n_y, n_z, n_x = mag.shape
     t = torch.from_dlpack
     smooth_stats_kernel[(n_y, n_z)](t(mag), t(wts), t(out), t(partial), n_z, n_x, len(wts) // 2, BLOCK=triton.next_power_of_2(n_x))
 
 
 def depth_stats_triton(partial, mix, state, out, alpha):
-    # mix (Z, Z), state and out (2, Y, Z), alpha (1,), all float64
+    # mix (Z, Z), state and out (2, Y, Z), alpha (1,), all float32
     n_y, n_z, _ = partial.shape
     t = torch.from_dlpack
     depth_stats_kernel[(n_y, n_z)](t(partial), t(mix), t(state), t(out), t(alpha), n_y, n_z, SLOTS=triton.next_power_of_2(n_z))
 
 
 def peak_list_triton(sm, stats, count, idx, z, reach, block=256):
-    # count (1,) int32, zeroed by the caller. fills idx[:count] (int32) and z[:count] (float64)
+    # count (1,) int32, zeroed by the caller. fills idx[:count] (int32) and z[:count] (float32)
     t = torch.from_dlpack
     peak_list_kernel[(triton.cdiv(sm.size, block),)](t(sm), t(stats), t(count), t(idx), t(z), *sm.shape, reach, BLOCK=block)
 
