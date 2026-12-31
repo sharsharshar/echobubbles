@@ -1,11 +1,14 @@
 # every version of the pipeline that's in git, timed again under the same conditions
 #   python bench_versions.py            10 rounds, writes sweeps/rerun.csv, sweeps/rerun_paced.csv and sweeps/rerun_frames.npz
 #   python bench_versions.py 1 1 5      quick: 1 round, 1 s per version, 5 s paced
+#   python bench_versions.py recent     only the steps since 12-28, tracker in the loop and in its own process, 6 rounds
+#                                       of 4 s passes (~30 min). adds to sweeps/dec28_to_now.csv
 # each round goes through all versions once, every other round backwards, so slow spells hit them alike, and the laptop
 # cools down before every pass. that takes longer than the passes: count on 1.5 hours for the 10 rounds.
 # a frame's time = from one frame's positions (tracks, where tracking is on) to the next one's, so it counts everything.
 # acquisition 0 on a loop, after 240 frames of warm-up. steps that were never committed can't be run again.
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -33,9 +36,19 @@ VERSIONS = [
     ("73da188", "threshold every 4th frame", {}, live, 3.81),
     ("7e6b48f", "adaptive filter, background per depth", {}, live, 4.32),
     ("29724b8", "detector tuned", {}, live, 4.27),
-    (NOW, "bigger first piece", {}, live, None),
+    ("be338ec", "bigger first piece", {}, live, None),
+    ("9abea27", "float32 detector, re and im in one read", {}, live, None),
+    (NOW, "arrays wrapped once, 4 x 8 tiles, two pieces", {}, live, None),
 ]
 PACED = ["29724b8", NOW]  # also fed at the recording's frame rate
+# commit, name, 16-bit frames
+RECENT = [
+    ("29724b8", "12-28", False),
+    ("be338ec", "+ bigger first piece", False),
+    ("9abea27", "+ float32 detector, re and im in one read", False),
+    ("d4bfb0f", "+ arrays wrapped once, 4 x 8 tiles, two pieces", False),
+    ("d4bfb0f", "+ 16-bit frames", True),
+]
 
 
 def gpu_temp():
@@ -47,8 +60,17 @@ def gpu_temp():
     return float("nan")
 
 
+def power_plan():
+    # windows' power plan, asked from wsl. it changes the speed, see notes.md
+    try:
+        out = subprocess.run(["/mnt/c/Windows/System32/powercfg.exe", "/getactivescheme"], capture_output=True, text=True, cwd="/mnt/c/Windows").stdout
+        return out[out.index("(") + 1:out.index(")")]
+    except (OSError, ValueError):
+        return ""
+
+
 def cool(limit=40, least=10, most=30):
-    # a warm laptop is about 4% slower, so every pass starts rested. -> gpu temperature it starts at
+    # a warm laptop can be a few % slower, so every pass starts rested. -> gpu temperature it starts at
     time.sleep(least)
     start = time.perf_counter()
     while gpu_temp() > limit and time.perf_counter() - start < most - least:
@@ -126,6 +148,68 @@ def child(commit, seconds, paced_seconds):
     print("RESULT" + json.dumps(out))
 
 
+def recent_child(commit, seconds, backwards):
+    # one pass for each of this commit's rows in RECENT, tracker in the loop and in its own process
+    sys.path.insert(0, os.getcwd())
+    import cupyx
+    import pipeline
+    from pipeline import Pipeline, iq_raw, n_frames, np
+    assert Path(pipeline.__file__).parent == Path.cwd()
+    # today's tracker for every version, 12-28 had none in its own process
+    spec = importlib.util.spec_from_file_location("todays_tracker", HERE / "tracker.py")
+    tracker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tracker)
+    out, frames = [], {}
+    for int16 in {row[2] for row in RECENT if row[0] == commit}:
+        frames[int16] = cupyx.empty_pinned((*iq_raw.shape, 2), np.int16) if int16 else cupyx.empty_pinned(iq_raw.shape, iq_raw.dtype)
+        for k in range(n_frames):
+            frames[int16][k] = pipeline.as_int16(iq_raw[k]) if int16 else iq_raw[k]
+    ways = [(name, int16, own) for c, name, int16 in RECENT if c == commit for own in (False, True)]
+    for name, int16, own in ways[::-1] if backwards else ways:
+        temp, p, t = cool(), Pipeline(), tracker.TrackerProcess() if own else tracker.Tracker()
+        warm, k, start, ready = 240, 0, 0, []
+        while k <= warm or time.perf_counter() - start < seconds:
+            if k == warm:
+                start = time.perf_counter()
+            d = p.step_ahead(frames[int16][k % n_frames])
+            k += 1
+            if d is not None:  # the frame before this one
+                t.update(d)
+                ready.append(time.perf_counter())
+        t.finish()
+        ms = np.diff((t.ready if own else ready)[warm:]) * 1e3
+        out.append([name, "own process" if own else "in the loop", temp, ms.round(4).tolist()])
+    print("RESULT" + json.dumps(out))
+
+
+def recent(rounds=6, seconds=4.0):
+    import csv
+
+    import numpy as np
+    commits, passes, temps = list(dict.fromkeys(row[0] for row in RECENT)), {}, {}
+    when, plan = time.strftime("%Y-%m-%d %H:%M"), power_plan()
+    with tempfile.TemporaryDirectory() as tmp:
+        where = unpack(commits, tmp)
+        for r in range(rounds):
+            for c in commits[::-1] if r % 2 else commits:
+                for name, way, temp, ms in run(["recent_child", c, str(seconds), str(r % 2)], where[c]):
+                    passes.setdefault((way, name), []).append(ms)
+                    temps.setdefault((way, name), []).append(temp)
+            print(f"round {r + 1} of {rounds} | " + "  ".join(f"{np.mean(passes[way, name][-1]):.2f}" for way in ("in the loop", "own process") for _, name, _ in RECENT), flush=True)
+            # everything so far, so an interrupted run isn't lost
+            rows = []
+            for way in ("in the loop", "own process"):
+                for c, name, _ in RECENT:
+                    m, a = [np.mean(x) for x in passes[way, name]], np.concatenate(passes[way, name])
+                    rows.append([when, c, name, way, f"{np.mean(m):.2f}", f"{1e3 / np.mean(m):.0f}", f"{min(m):.2f}", f"{max(m):.2f}",
+                                 *(f"{v:.1f}" for v in (np.percentile(a, 95), np.percentile(a, 99), a.min(), a.max())), len(m), len(a), f"{max(temps[way, name]):.0f}", plan])
+            path = HERE / "sweeps/dec28_to_now.csv"
+            old = [line for line in csv.reader(path.open()) if line[0] != when]
+            with open(path, "w", newline="") as file:
+                csv.writer(file, lineterminator="\n").writerows(old + rows)
+    print("\n".join(",".join(map(str, row)) for row in [old[0], *rows]))
+
+
 def gpu_state():
     q = "temperature.gpu,power.draw,clocks.gr"
     for smi in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"]:
@@ -136,6 +220,29 @@ def gpu_state():
     return ""
 
 
+def unpack(commits, tmp):
+    # -> the folder each version runs in
+    where = {NOW: HERE}
+    for c in commits:
+        if c != NOW:
+            where[c] = Path(tmp).resolve() / c
+            where[c].mkdir()
+            tar = subprocess.run(["git", "archive", c], cwd=HERE, capture_output=True, check=True).stdout
+            subprocess.run(["tar", "-x", "-C", where[c]], input=tar, check=True)
+            (where[c] / "sample_ultratrace.h5").symlink_to((HERE / "sample_ultratrace.h5").resolve())
+    return where
+
+
+def run(args, folder):
+    # this script in that folder, in a python of its own -> what it prints after RESULT
+    done = subprocess.run([sys.executable, "-W", "ignore", __file__, *args], cwd=folder, capture_output=True, text=True,
+                          env={**os.environ, "MPLBACKEND": "Agg"})
+    line = [x for x in done.stdout.splitlines() if x.startswith("RESULT")]
+    if not line:
+        sys.exit(f"{args} failed:\n{done.stderr[-3000:]}")
+    return json.loads(line[0][6:])
+
+
 def main(rounds=10, seconds=5.0, paced_seconds=60.0):
     import csv
 
@@ -143,23 +250,11 @@ def main(rounds=10, seconds=5.0, paced_seconds=60.0):
     commits = list(dict.fromkeys(v[0] for v in VERSIONS))
     frames, paced, plane = {v[1]: [] for v in VERSIONS}, {c: [] for c in PACED}, {}
     with tempfile.TemporaryDirectory() as tmp:
-        where = {NOW: HERE}
-        for c in commits:
-            if c != NOW:
-                where[c] = Path(tmp).resolve() / c
-                where[c].mkdir()
-                tar = subprocess.run(["git", "archive", c], cwd=HERE, capture_output=True, check=True).stdout
-                subprocess.run(["tar", "-x", "-C", where[c]], input=tar, check=True)
-                (where[c] / "sample_ultratrace.h5").symlink_to((HERE / "sample_ultratrace.h5").resolve())
+        where = unpack(commits, tmp)
         for r in range(rounds):
             for c in commits if r % 2 == 0 else commits[::-1]:
                 # paced runs take a minute each, so only in the first half of the rounds
-                done = subprocess.run([sys.executable, "-W", "ignore", __file__, "child", c, str(seconds), str(paced_seconds if r < (rounds + 1) // 2 else 0)],
-                                      cwd=where[c], capture_output=True, text=True, env={**os.environ, "MPLBACKEND": "Agg"})
-                line = [x for x in done.stdout.splitlines() if x.startswith("RESULT")]
-                if not line:
-                    sys.exit(f"{c} failed:\n{done.stderr[-3000:]}")
-                res = json.loads(line[0][6:])
+                res = run(["child", c, str(seconds), str(paced_seconds if r < (rounds + 1) // 2 else 0)], where[c])
                 for name, ms in res["frames"].items():
                     frames[name].append(ms)
                 if res["paced"]:
@@ -197,5 +292,9 @@ def main(rounds=10, seconds=5.0, paced_seconds=60.0):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["child"]:
         child(sys.argv[2], float(sys.argv[3]), float(sys.argv[4]))
+    elif sys.argv[1:2] == ["recent_child"]:
+        recent_child(sys.argv[2], float(sys.argv[3]), sys.argv[4] == "1")
+    elif sys.argv[1:2] == ["recent"]:
+        recent(*(t(x) for t, x in zip((int, float), sys.argv[2:])))
     else:
         main(*(t(x) for t, x in zip((int, float, float), sys.argv[1:])))

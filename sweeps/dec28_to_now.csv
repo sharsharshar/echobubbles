@@ -1,9 +1,29 @@
-when,commit,version,tracker,mean,fps,lowest_pass,highest_pass,p95,p99,best,worst,passes,frames
-2026-12-30 14:12,29724b8,Dec 28,in the loop,4.45,225,4.35,4.61,5.7,6.7,2.3,21.7,8,5390
-2026-12-30 14:12,be338ec,+ bigger first piece,in the loop,4.18,239,4.03,4.31,5.5,6.6,2.4,9.9,8,5737
-2026-12-30 14:12,12f84e2,+ detector in float32,in the loop,4.00,250,3.86,4.22,5.4,6.8,2.0,14.2,8,5991
-2026-12-30 14:12,9abea27,+ re and im in one read,in the loop,3.81,262,3.67,4.07,5.1,6.3,2.0,11.3,8,6294
-2026-12-30 14:12,29724b8,Dec 28,own process,4.32,232,4.17,4.45,5.6,6.3,1.4,9.8,8,5555
-2026-12-30 14:12,be338ec,+ bigger first piece,own process,3.99,251,3.91,4.11,5.1,6.2,1.6,8.1,8,6006
-2026-12-30 14:12,12f84e2,+ detector in float32,own process,3.85,260,3.77,4.00,5.1,6.2,1.5,10.9,8,6225
-2026-12-30 14:12,9abea27,+ re and im in one read,own process,3.66,273,3.58,3.77,5.0,6.1,1.5,11.2,8,6548
+when,commit,version,tracker,mean,fps,lowest_pass,highest_pass,p95,p99,best,worst,passes,frames,hottest_start_C,power_plan
+2026-12-30 14:12,29724b8,Dec 28,in the loop,4.45,225,4.35,4.61,5.7,6.7,2.3,21.7,8,5390,,Balanced
+2026-12-30 14:12,be338ec,+ bigger first piece,in the loop,4.18,239,4.03,4.31,5.5,6.6,2.4,9.9,8,5737,,Balanced
+2026-12-30 14:12,12f84e2,+ detector in float32,in the loop,4.00,250,3.86,4.22,5.4,6.8,2.0,14.2,8,5991,,Balanced
+2026-12-30 14:12,9abea27,+ re and im in one read,in the loop,3.81,262,3.67,4.07,5.1,6.3,2.0,11.3,8,6294,,Balanced
+2026-12-30 14:12,29724b8,Dec 28,own process,4.32,232,4.17,4.45,5.6,6.3,1.4,9.8,8,5555,,Balanced
+2026-12-30 14:12,be338ec,+ bigger first piece,own process,3.99,251,3.91,4.11,5.1,6.2,1.6,8.1,8,6006,,Balanced
+2026-12-30 14:12,12f84e2,+ detector in float32,own process,3.85,260,3.77,4.00,5.1,6.2,1.5,10.9,8,6225,,Balanced
+2026-12-30 14:12,9abea27,+ re and im in one read,own process,3.66,273,3.58,3.77,5.0,6.1,1.5,11.2,8,6548,,Balanced
+2026-12-30 19:46,29724b8,12-28,in the loop,4.37,229,4.33,4.47,5.8,6.7,2.2,9.4,6,5487,40,Balanced
+2026-12-30 19:46,be338ec,+ bigger first piece,in the loop,4.19,239,3.99,4.34,5.7,6.9,2.3,10.6,6,5732,40,Balanced
+2026-12-30 19:46,9abea27,"+ float32 detector, re and im in one read",in the loop,3.86,259,3.64,4.29,5.4,6.7,1.9,10.1,6,6237,41,Balanced
+2026-12-30 19:46,d4bfb0f,"+ arrays wrapped once, 4 x 8 tiles, two pieces",in the loop,3.47,288,3.40,3.60,5.0,6.2,2.1,11.3,6,6910,40,Balanced
+2026-12-30 19:46,d4bfb0f,+ 16-bit frames,in the loop,3.43,292,3.30,3.52,5.0,6.0,2.1,9.5,6,6997,40,Balanced
+2026-12-30 19:46,29724b8,12-28,own process,4.28,234,4.22,4.37,5.7,6.6,1.4,9.0,6,5597,40,Balanced
+2026-12-30 19:46,be338ec,+ bigger first piece,own process,3.90,256,3.81,4.02,5.2,6.1,1.4,7.8,6,6143,40,Balanced
+2026-12-30 19:46,9abea27,"+ float32 detector, re and im in one read",own process,3.64,275,3.44,4.04,5.1,6.2,1.3,12.4,6,6606,40,Balanced
+2026-12-30 19:46,d4bfb0f,"+ arrays wrapped once, 4 x 8 tiles, two pieces",own process,3.25,308,3.12,3.58,4.8,5.8,0.6,15.2,6,7393,40,Balanced
+2026-12-30 19:46,d4bfb0f,+ 16-bit frames,own process,3.23,310,3.07,3.71,4.9,6.1,1.2,18.1,6,7454,40,Balanced
+2026-12-30 21:24,29724b8,12-28,in the loop,4.15,241,4.07,4.19,5.2,5.9,2.2,7.7,6,5772,40,High performance
+2026-12-30 21:24,be338ec,+ bigger first piece,in the loop,3.96,253,3.92,3.99,5.1,6.0,2.3,9.1,6,6057,40,High performance
+2026-12-30 21:24,9abea27,"+ float32 detector, re and im in one read",in the loop,3.61,277,3.57,3.66,4.7,5.6,1.9,9.8,6,6640,40,High performance
+2026-12-30 21:24,d4bfb0f,"+ arrays wrapped once, 4 x 8 tiles, two pieces",in the loop,3.30,303,3.20,3.47,4.6,5.7,2.2,8.9,6,7272,40,High performance
+2026-12-30 21:24,d4bfb0f,+ 16-bit frames,in the loop,3.24,309,3.16,3.29,4.4,5.4,2.1,8.2,6,7408,40,High performance
+2026-12-30 21:24,29724b8,12-28,own process,4.11,243,4.08,4.13,5.3,6.0,0.7,12.1,6,5833,40,High performance
+2026-12-30 21:24,be338ec,+ bigger first piece,own process,3.87,258,3.86,3.90,4.9,5.7,1.5,9.6,6,6193,40,High performance
+2026-12-30 21:24,9abea27,"+ float32 detector, re and im in one read",own process,3.56,281,3.46,3.65,4.7,5.9,1.6,26.3,6,6739,40,High performance
+2026-12-30 21:24,d4bfb0f,"+ arrays wrapped once, 4 x 8 tiles, two pieces",own process,3.10,323,3.05,3.13,4.2,4.9,1.1,14.1,6,7736,40,High performance
+2026-12-30 21:24,d4bfb0f,+ 16-bit frames,own process,3.02,331,2.96,3.07,4.2,5.0,1.2,11.6,6,7937,40,High performance

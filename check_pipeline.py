@@ -3,6 +3,8 @@
 #   python check_pipeline.py 3d   the default 13 planes: time per stage and end to end
 #   python check_pipeline.py live with tracking, frames in page-locked memory: as fast as possible, then at the scanner's rate (~7 min).
 #                                 "live 5" does the second part five times (~15 min). adds to sweeps/live.csv and live_paced.csv
+#   python check_pipeline.py long 10 minutes at the scanner's rate with the gpu's temperature, and how much slower the hot
+#                                 laptop is afterwards (~13 min). "long 5": 5 minutes. writes sweeps/live_long.csv
 import sys
 import time
 
@@ -127,11 +129,10 @@ if "3d" in sys.argv:
             print(f"  their tracker on all frames: {len(tr)} tracks, median {np.median(sp):.1f} mm/s, {np.mean(sp < 1):.0%} stationary, {t_track / n_frames * 1e3:.2f} ms per frame")
     print(f"gpu memory: {cp.get_default_memory_pool().used_bytes() / 1e6:.0f} MB in use")
 
-if "live" in sys.argv:
-    # tracker in the loop or in its own process, step_ahead's pieces as they are or all the same size (as before 2026-12-30)
+if "live" in sys.argv or "long" in sys.argv:
     import csv
 
-    from bench_versions import cool
+    from bench_versions import cool, power_plan
     from tracker import Tracker, TrackerProcess
 
     when, rows = time.strftime("%Y-%m-%d %H:%M"), {}
@@ -140,7 +141,8 @@ if "live" in sys.argv:
     warm, now = 240, time.perf_counter
 
     def live(seconds, own_process, even=False, paced=False):
-        # -> ms from one frame's tracks to the next one's, ms from a frame existing to its tracks, number of tracks
+        # -> ms from one frame's tracks to the next one's, ms from a frame existing to its tracks, number of tracks,
+        #    clock time of the first frame that counts
         p, t = Pipeline(), TrackerProcess() if own_process else Tracker()
         if even:
             p.pieces = [(len(p.zc) * k // 4, len(p.zc) * (k + 1) // 4) for k in range(4)]
@@ -155,10 +157,13 @@ if "live" in sys.argv:
                 t.update(d)
                 ready.append(now())
             k += 1
+        began = time.time() - (now() - start)
         tracks = t.finish()
         ready = np.array(t.ready if own_process else ready)
-        return np.diff(ready[warm:]) * 1e3, (ready[warm:] - start - np.arange(len(ready) - warm) / fr) * 1e3, len(tracks)
+        return np.diff(ready[warm:]) * 1e3, (ready[warm:] - start - np.arange(len(ready) - warm) / fr) * 1e3, len(tracks), began
 
+if "live" in sys.argv:
+    # tracker in the loop or in its own process, step_ahead's pieces as they are or all the same size (as before 2026-12-30)
     ways = {"even pieces, tracker in the loop": (False, True), "tracker in the loop": (False, False),
             "even pieces, tracker in its own process": (True, True), "tracker in its own process": (True, False)}
     ms, temps = {name: [] for name in ways}, {name: [] for name in ways}
@@ -192,3 +197,43 @@ if "live" in sys.argv:
     for path, new in (("sweeps/live.csv", [[when, name, *r] for name, r in rows.items()]), ("sweeps/live_paced.csv", paced)):
         with open(path, "a", newline="") as file:
             csv.writer(file, lineterminator="\n").writerows(new)
+
+if "long" in sys.argv:
+    # tracker in its own process. as fast as possible three times rested, then at the scanner's rate for minutes, then
+    # three times again right away, with the laptop as hot as that made it
+    import shutil
+    import subprocess
+
+    minutes = int(next((a for a in sys.argv[1:] if a.isdigit()), 10))
+    live(0.1, True)  # compiles
+    rested, hot = [], []
+    for _ in range(3):
+        cool()
+        rested.append(live(4, True)[0].mean())
+    cool()
+    every = 10  # seconds
+    smi = subprocess.Popen([shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=temperature.gpu,clocks.gr,power.draw",
+                            "--format=csv,noheader,nounits", "-l", str(every)], stdout=subprocess.PIPE, text=True)
+    _, late, _, began = live(60 * minutes, True, paced=True)
+    smi.terminate()
+    gpu = [line.split(", ") for line in smi.communicate()[0].splitlines()]
+    for _ in range(3):
+        hot.append(live(4, True)[0].mean())
+
+    stats = lambda x: [f"{v:.1f}" for v in (np.mean(x), np.median(x), *np.percentile(x, [95, 99]), np.min(x), np.max(x))]
+    per = round(every * fr)
+    rows = [[k * every, *stats(late[k * per:(k + 1) * per]), *(gpu[k] if k < len(gpu) else ["", "", ""])] for k in range(len(late) // per)]
+    with open("sweeps/live_long.csv", "w", newline="") as file:
+        w = csv.writer(file, lineterminator="\n")
+        w.writerow(["second", "mean_ms_late", "median", "p95", "p99", "best", "worst", "gpu_C", "gpu_MHz", "gpu_W"])
+        w.writerows(rows)
+    print(f"\n{minutes} minutes at {fr:.0f} frames per second, {len(late)} frames, ms from a frame to its tracks")
+    for name, x in (("all of it", late), ("first minute", late[:round(60 * fr)]), ("last minute", late[-round(60 * fr):])):
+        print(f"  {name:13s} mean {{}}, median {{}}, 95th pct {{}}, 99th {{}}, best {{}}, worst {{}}".format(*stats(x)))
+    print(f"  frames over 20 ms: {(late > 20).sum()}, over 50 ms: {(late > 50).sum()}, power plan: {power_plan()}")
+    slow = np.flatnonzero(late > 20)
+    for x in np.split(slow, np.flatnonzero(np.diff(slow) > fr) + 1) if len(slow) else []:  # within a second = one hitch
+        print(f"    {time.strftime('%H:%M:%S', time.localtime(began + x[0] / fr))}, {x[0] / fr:.1f} s in: {len(x)} frames, up to {late[x].max():.0f} ms")
+    print("  gpu C, MHz, W at each minute: " + " | ".join(" ".join(g) for g in gpu[::60 // every]))
+    print(f"as fast as possible: rested {np.mean(rested):.2f} ms per frame ({min(rested):.2f} to {max(rested):.2f}), right after "
+          f"{np.mean(hot):.2f} ({min(hot):.2f} to {max(hot):.2f}), {np.mean(hot) / np.mean(rested) - 1:+.0%}")

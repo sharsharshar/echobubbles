@@ -78,7 +78,7 @@ take longer than 4.5 ms.
 
 - the script behind 4.27 again, two passes as then, three times per version, in unleashed mode: detector tuned 4.52
   (4.46 to 4.56), bigger first piece 4.35 (4.29 to 4.45). with the tracker in its own process 4.37 and 4.11. that
-  row was 4.13 on 12-28, so the whole run was about 6% quicker then, not just one pass. most likely heat, see
+  row was 4.13 on 12-28, so the whole run was about 6% quicker then, not just one pass. windows' power plan, see
   "why the same code changes speed".
 - the steps that were never committed can't be run again: 33.57, 26.32, 21.09, 20.19, 17.00, 8.28 and 7.77 in the
   timeline. 7.24 is ab42410 with `exact_gram=True`, 7.71 now.
@@ -112,7 +112,7 @@ both were on time again at the end of all five. the hiccups are what the separat
 
 - the first and third row are 12-28's 4.27 and 4.13 again. it's the laptop, not the new test: `bench_versions.py`'s own
   passes gave 4.29 (detector tuned) and 4.10 (bigger first piece) right after, 4.49 and 4.27 in the morning. no restart in
-  between, same power plan. most likely heat, see "why the same code changes speed".
+  between, same power plan (balanced, which lets the speed drift), see "why the same code changes speed".
 
 ### detector in float32, re and im in one read (2026-12-30, 14:12)
 
@@ -126,7 +126,7 @@ two small changes to the kernels. 8 passes of 3 s per version in alternating ord
 | detector in float32 | 4.00 | 3.85 |
 | **re and im in one read** | **3.81** | **3.66** |
 
-`check_pipeline.py live` right after: 3.87 and 3.67. the laptop was warm: 12-28's version gave 4.27 and 4.13 then.
+`check_pipeline.py live` right after: 3.87 and 3.67. on the balanced plan, in a slow spell: 12-28's version gave 4.27 and 4.13 then.
 
 - detections on the 40 scored acquisitions: the same in 9,595 of 9,600 frames, about one bubble different in the other five.
   not scored again.
@@ -135,11 +135,28 @@ two small changes to the kernels. 8 passes of 3 s per version in alternating ord
   float64. its bytes are what a kernel touches, not measured traffic.
 - tried, no gain: other tile shapes, beamforming on a second stream. the gpu's own sin and cos: 1 to 2% off the kernel, but moved 9% of positions by over 1 um.
 
-### why the same code changes speed (2026-12-30, 14:59)
+### why the same code changes speed (2026-12-30, 14:59, corrected 22:10)
 
 question: 12-28's version gives 4.27 one time and 4.45 to 4.52 another. why?
 
-answer: mostly heat. the slow numbers came during or after long runs. fans at max, 12-28's version, tracker in the loop:
+answer: windows' power plan. on "balanced" it drifts from session to session, on "high performance" it's quicker and stays put.
+12-28's version, cooled, short passes taking turns between the plans (1.5 s each, 3 s in the first row), ms per frame:
+
+| | balanced, in the loop | high performance, in the loop | balanced, own process | high performance, own process |
+|---|---|---|---|---|
+| 21:05 | 4.36 | 4.20 | 4.27 | 4.17 |
+| 21:21 | 4.34 | 4.12 | 4.27 | 4.12 |
+| 21:44 | 4.29 | 4.05 | 4.19 | 4.07 |
+| 21:59 | 4.40 | 4.14 | 4.25 | 4.11 |
+
+- every session today: balanced 4.09 to 4.52 in the loop, high performance 4.05 to 4.20.
+- the plan isn't in windows' list on this laptop, but `powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c` works from
+  powershell, 381b4222-f694-41f0-9685-ff5bb260df2e is balanced again. omen's unleashed mode is something else, both were on.
+- the difference between the plans: the cpu's lowest speed is 5% on balanced, 100% on high performance. the eigenvector step on
+  the cpu takes the same time on both, so the time probably goes between launches. not measured.
+- not it: which cpu core python runs on, 2.5 or 4 s passes, restarting. one or two other busy cores don't matter, four cost 0.4 ms.
+
+this first said "mostly heat", from this test on balanced:
 
 | laptop | ms per frame |
 |---|---|
@@ -148,9 +165,8 @@ answer: mostly heat. the slow numbers came during or after long runs. fans at ma
 | 30 s later | 4.17 |
 | 75 s after that | 4.27 |
 
-- so not only heat, as the last row shows. a single set of passes is good to about 0.1 ms.
-- the gpu's clock hardly moves (2,550 MHz), the cpu's boost falls. the gpu waits for python a lot, so probably that.
-- the temperature wasn't logged in the slow runs before this, so for those it's a guess.
+- heat costs less than that: right after 10 minutes at the scanner's rate, d4bfb0f was 5% slower, 2% quicker and 3% slower than rested.
+- the gpu's clock hardly moves (2,550 MHz).
 
 `check_pipeline.py live` and `bench_versions.py` now let the gpu cool to 40 C (10 to 30 s) before every pass. three sessions
 in half an hour, ms per frame:
@@ -162,7 +178,45 @@ in half an hour, ms per frame:
 | 9abea27, tracker in the loop | 3.68 | 3.61 | 3.62 |
 | **9abea27, tracker in its own process** | **3.48** | **3.45** | **3.48** |
 
-only compare numbers that were taken this way with each other. a real scan runs without breaks, so add about 4% for that.
+only compare numbers from the same session, or on the same plan.
+
+### every step since 12-28, on high performance (2026-12-30, 21:24)
+
+`python bench_versions.py recent`: 6 passes of 4 s per row in alternating order, cooled before each, page-locked, acquisition 0.
+ms per frame, best and worst are single frames (sweeps/dec28_to_now.csv, which also has the same table on balanced from 19:46):
+
+| tracker in the loop | mean | passes | p95 | p99 | best | worst |
+|---|---|---|---|---|---|---|
+| 12-28 (29724b8) | 4.15 | 4.07 to 4.19 | 5.2 | 5.9 | 2.2 | 7.7 |
+| bigger first piece (be338ec) | 3.96 | 3.92 to 3.99 | 5.1 | 6.0 | 2.3 | 9.1 |
+| detector in float32, re and im in one read (9abea27) | 3.61 | 3.57 to 3.66 | 4.7 | 5.6 | 1.9 | 9.8 |
+| arrays wrapped once, 4 x 8 tiles, two pieces (d4bfb0f) | 3.30 | 3.20 to 3.47 | 4.6 | 5.7 | 2.2 | 8.9 |
+| the same, 16-bit frames | 3.24 | 3.16 to 3.29 | 4.4 | 5.4 | 2.1 | 8.2 |
+
+| tracker in its own process | mean | passes | p95 | p99 | best | worst |
+|---|---|---|---|---|---|---|
+| 12-28 (29724b8) | 4.11 | 4.08 to 4.13 | 5.3 | 6.0 | 0.7 | 12.1 |
+| bigger first piece (be338ec) | 3.87 | 3.86 to 3.90 | 4.9 | 5.7 | 1.5 | 9.6 |
+| detector in float32, re and im in one read (9abea27) | 3.56 | 3.46 to 3.65 | 4.7 | 5.9 | 1.6 | 26.3 |
+| **arrays wrapped once, 4 x 8 tiles, two pieces (d4bfb0f)** | **3.10** | 3.05 to 3.13 | 4.2 | 4.9 | 1.1 | 14.1 |
+| the same, 16-bit frames | 3.02 | 2.96 to 3.07 | 4.2 | 5.0 | 1.2 | 11.6 |
+
+- d4bfb0f gives the detections of 9abea27 in 9,600 of 9,600 frames on the 40 scored acquisitions, `step_ahead` and 16-bit
+  frames included.
+- a frame has ~1,050 peaks before the threshold, not ~650. 9% of frames had more than 1,536, so the box list holds 2,048.
+
+ten minutes at 222.43 per second (`python check_pipeline.py long`, sweeps/live_long.csv), d4bfb0f, tracker in its own process,
+ms from a frame to its tracks:
+
+| | mean | median | p95 | p99 | best | worst | frames over 20 ms |
+|---|---|---|---|---|---|---|---|
+| **high performance** | **7.7** | 7.6 | 8.7 | 9.5 | 6.7 | 30.5 | 4 of 133,458 |
+| balanced | 8.1 | 7.8 | 9.5 | 10.8 | 6.7 | 74.0 | 290 of 133,452 |
+| balanced, again | 25.3 | 8.0 | 10.3 | 895.5 | 6.7 | 1,530.8 | 2,936 of 133,457 |
+
+- the first and last minute on high performance are the same, 7.7. the gpu went from 39 to 61 C.
+- someone was using the laptop at the end of the first balanced run. the second stalled for 1.5 s right at the start and caught
+  up in about 15 s, why isn't known. one run on high performance doesn't show that it can't happen there.
 
 ### accuracy of every version, scored again (2026-12-30)
 
