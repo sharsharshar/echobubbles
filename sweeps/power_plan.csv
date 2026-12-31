@@ -1,0 +1,89 @@
+session,clock,power_plan,tracker,ms_per_frame,eigenvector_step_us,start_C,seconds
+1,21:05:19,Balanced,in the loop,4.36,607,40,3
+1,21:05:33,Balanced,own process,4.26,668,39,3
+1,21:05:48,High performance,in the loop,4.23,641,40,3
+1,21:06:02,High performance,own process,4.14,698,40,3
+1,21:06:17,High performance,own process,4.10,654,40,3
+1,21:06:32,High performance,in the loop,4.20,617,40,3
+1,21:06:47,Balanced,own process,4.26,629,39,3
+1,21:07:01,Balanced,in the loop,4.34,626,39,3
+1,21:07:16,Balanced,in the loop,4.36,607,38,3
+1,21:07:30,Balanced,own process,4.34,677,39,3
+1,21:07:45,High performance,in the loop,4.15,593,39,3
+1,21:08:00,High performance,own process,4.13,645,40,3
+1,21:08:14,High performance,own process,4.30,680,40,3
+1,21:08:31,High performance,in the loop,4.20,611,40,3
+1,21:08:46,Balanced,own process,4.24,611,39,3
+1,21:09:00,Balanced,in the loop,4.38,609,39,3
+2,,High performance,in the loop,4.31,,,3
+2,,High performance,own process,4.15,,,3
+2,,High performance,in the loop,4.08,,,3
+2,,High performance,own process,4.12,,,3
+2,,High performance,own process,4.09,,,3
+2,,High performance,in the loop,4.16,,,3
+2,,High performance,own process,4.13,,,3
+2,,High performance,in the loop,4.12,,,3
+2,,High performance,in the loop,4.22,,,3
+2,,High performance,own process,4.16,,,3
+2,,High performance,in the loop,4.18,,,3
+2,,High performance,own process,4.15,,,3
+3,,High performance,in the loop,4.11,,,3
+3,,High performance,own process,4.13,,,3
+3,,High performance,in the loop,4.17,,,3
+3,,High performance,own process,4.11,,,3
+3,,High performance,own process,4.05,,,3
+3,,High performance,in the loop,4.22,,,3
+3,,High performance,own process,4.05,,,3
+3,,High performance,in the loop,4.19,,,3
+3,,High performance,in the loop,4.08,,,3
+3,,High performance,own process,4.12,,,3
+3,,High performance,in the loop,4.14,,,3
+3,,High performance,own process,4.10,,,3
+4,21:21:00,Balanced,in the loop,4.45,614,33,1.5
+4,21:21:13,Balanced,own process,4.30,653,34,1.5
+4,21:21:27,High performance,in the loop,4.12,583,34,1.5
+4,21:21:40,High performance,own process,4.06,603,35,1.5
+4,21:21:53,High performance,own process,4.17,662,36,1.5
+4,21:22:06,High performance,in the loop,4.15,609,36,1.5
+4,21:22:19,Balanced,own process,4.29,671,36,1.5
+4,21:22:32,Balanced,in the loop,4.31,590,36,1.5
+4,21:22:45,Balanced,in the loop,4.30,592,36,1.5
+4,21:22:58,Balanced,own process,4.25,624,36,1.5
+4,21:23:12,High performance,in the loop,4.13,583,36,1.5
+4,21:23:25,High performance,own process,4.10,628,36,1.5
+4,21:23:38,High performance,own process,4.13,653,37,1.5
+4,21:23:51,High performance,in the loop,4.08,576,37,1.5
+4,21:24:04,Balanced,own process,4.25,626,36,1.5
+4,21:24:17,Balanced,in the loop,4.29,590,36,1.5
+5,21:44:15,Balanced,in the loop,4.41,635,40,1.5
+5,21:44:28,Balanced,own process,4.23,680,39,1.5
+5,21:44:42,High performance,in the loop,4.01,581,38,1.5
+5,21:44:55,High performance,own process,4.13,664,38,1.5
+5,21:45:08,High performance,own process,4.08,688,38,1.5
+5,21:45:21,High performance,in the loop,4.12,615,38,1.5
+5,21:45:34,Balanced,own process,4.15,666,38,1.5
+5,21:45:47,Balanced,in the loop,4.16,590,37,1.5
+5,21:46:00,Balanced,in the loop,4.27,624,37,1.5
+5,21:46:13,Balanced,own process,4.16,671,36,1.5
+5,21:46:26,High performance,in the loop,4.00,579,37,1.5
+5,21:46:39,High performance,own process,4.03,656,37,1.5
+5,21:46:52,High performance,own process,4.03,655,37,1.5
+5,21:47:05,High performance,in the loop,4.05,605,38,1.5
+5,21:47:19,Balanced,own process,4.23,674,37,1.5
+5,21:47:32,Balanced,in the loop,4.33,606,36,1.5
+6,21:59:44,Balanced,in the loop,4.53,664,42,1.5
+6,22:00:03,Balanced,own process,4.19,623,40,1.5
+6,22:00:17,High performance,in the loop,4.04,578,40,1.5
+6,22:00:31,High performance,own process,4.05,612,40,1.5
+6,22:00:45,High performance,own process,4.15,683,40,1.5
+6,22:00:58,High performance,in the loop,4.22,636,40,1.5
+6,22:01:11,Balanced,own process,4.28,681,39,1.5
+6,22:01:24,Balanced,in the loop,4.34,596,38,1.5
+6,22:01:37,Balanced,in the loop,4.34,601,38,1.5
+6,22:01:50,Balanced,own process,4.29,675,38,1.5
+6,22:02:03,High performance,in the loop,4.11,589,38,1.5
+6,22:02:16,High performance,own process,4.12,643,38,1.5
+6,22:02:29,High performance,own process,4.11,687,38,1.5
+6,22:02:42,High performance,in the loop,4.19,622,38,1.5
+6,22:02:56,Balanced,own process,4.25,672,38,1.5
+6,22:03:09,Balanced,in the loop,4.37,618,38,1.5

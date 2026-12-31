@@ -140,7 +140,8 @@ two small changes to the kernels. 8 passes of 3 s per version in alternating ord
 question: 12-28's version gives 4.27 one time and 4.45 to 4.52 another. why?
 
 answer: windows' power plan. on "balanced" it drifts from session to session, on "high performance" it's quicker and stays put.
-12-28's version, cooled, short passes taking turns between the plans (1.5 s each, 3 s in the first row), ms per frame:
+12-28's version, cooled, short passes taking turns between the plans (1.5 s each, 3 s in the first row), ms per frame
+(sweeps/power_plan.csv has every pass):
 
 | | balanced, in the loop | high performance, in the loop | balanced, own process | high performance, own process |
 |---|---|---|---|---|
@@ -149,12 +150,22 @@ answer: windows' power plan. on "balanced" it drifts from session to session, on
 | 21:44 | 4.29 | 4.05 | 4.19 | 4.07 |
 | 21:59 | 4.40 | 4.14 | 4.25 | 4.11 |
 
+- two more sessions on high performance only: 4.18 and 4.15 in the loop, 4.13 and 4.09 in its own process.
 - every session today: balanced 4.09 to 4.52 in the loop, high performance 4.05 to 4.20.
+- what makes balanced quick one time and slow another isn't known. two passes 90 s apart gave 4.41 and 4.16 with nothing changed.
 - the plan isn't in windows' list on this laptop, but `powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c` works from
   powershell, 381b4222-f694-41f0-9685-ff5bb260df2e is balanced again. omen's unleashed mode is something else, both were on.
 - the difference between the plans: the cpu's lowest speed is 5% on balanced, 100% on high performance. the eigenvector step on
   the cpu takes the same time on both, so the time probably goes between launches. not measured.
-- not it: which cpu core python runs on, 2.5 or 4 s passes, restarting. one or two other busy cores don't matter, four cost 0.4 ms.
+- not it: which cpu core python runs on, 2.5 or 4 s passes, restarting.
+
+what it goes with, on balanced:
+
+- 17 passes of 12-28's version, 4.26 to 4.53 ms. correlation of ms per frame with the eigenvector step's time 0.89, gpu temperature
+  0.31, beamforming on its own -0.18, the cpu clock windows reports -0.05. so the cpu's side, not the gpu's.
+- d4bfb0f in the same run: 3.34 to 3.51 ms, correlation with the eigenvector step 0.13.
+- a busy gpu slows the cpu: the eigenvector step takes 402 us alone, 498 with the gpu busy, 416 with four other cores busy.
+- 12-28's version next to other work: 4.34 ms alone, 4.32 with one busy core, 4.37 with two, 4.74 with four, 5.15 with eight.
 
 this first said "mostly heat", from this test on balanced:
 
@@ -215,6 +226,7 @@ ms from a frame to its tracks:
 | balanced, again | 25.3 | 8.0 | 10.3 | 895.5 | 6.7 | 1,530.8 | 2,936 of 133,457 |
 
 - the first and last minute on high performance are the same, 7.7. the gpu went from 39 to 61 C.
+- the first balanced run is in sweeps/live_long_balanced.csv, the second one's log wasn't kept.
 - someone was using the laptop at the end of the first balanced run. the second stalled for 1.5 s right at the start and caught
   up in about 15 s, why isn't known. one run on high performance doesn't show that it can't happen there.
 
