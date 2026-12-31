@@ -51,20 +51,21 @@ def weighted_sum_mag_kernel(x_ptr, w_ptr, out_ptr, n_frames, n_values, n_last, B
     tl.store(out_ptr + (offs % n_last) * (n_values // n_last) + offs // n_last, tl.sqrt(acc_re * acc_re + acc_im * acc_im), mask=mask)
 
 
-def filtered_magnitude_triton(window, w, shape, block=1024):
-    # (n, P) complex64 frames, each a (Z, X, Y) volume, (n,) weights -> (Y, Z, X) float32
-    w = cp.ascontiguousarray(w, dtype=cp.complex64)
-    n_z, n_x, n_y = shape
-    out = cp.empty((n_y, n_z, n_x), dtype=cp.float32)
+def filtered_magnitude_triton(window, w, out, block=1024):
+    # wrapped (n, P) complex64 frames, each a (Z, X, Y) volume, (n,) complex64 weights -> wrapped out (Y, Z, X) float32
     n_values = window.shape[1]
-    weighted_sum_mag_kernel[(triton.cdiv(n_values, block),)](as_floats(window), as_floats(w), torch.from_dlpack(out),
-                                                             len(window), n_values, n_y, BLOCK=block)
-    return out
+    weighted_sum_mag_kernel[(triton.cdiv(n_values, block),)](window, as_floats(w), out, len(window), n_values, len(out), BLOCK=block)
 
 
 def as_floats(a):
     # cupy complex64 -> torch float32 over the same memory, last axis (re, im)
     return torch.view_as_real(torch.from_dlpack(a))
+
+
+def wrap(a):
+    # cupy array -> torch tensor over the same memory, the form a triton launch takes. complex ones as_floats.
+    # costs the cpu several us a time, so what the pipeline keeps between frames it wraps once
+    return as_floats(a) if a.dtype.kind == "c" else torch.from_dlpack(a)
 
 
 def apply_weights_triton(window, w, block=1024):
@@ -166,24 +167,47 @@ def peak_list_kernel(sm_ptr, stats_ptr, count_ptr, idx_ptr, z_ptr, n_y, n_z, n_x
     tl.store(z_ptr + at, own, mask=is_peak)
 
 
+@triton.jit
+def boxes_kernel(mag_ptr, count_ptr, idx_ptr, out_ptr, n_y, n_z, n_x, n_out, BLOCK: tl.constexpr):
+    # the 3 x 3 x 3 values around every peak in the list, for the centroids. past an edge: the edge value again
+    j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = (j < tl.load(count_ptr)) & (j < n_out)
+    at = tl.load(idx_ptr + j, mask=mask, other=0)
+    y = at // (n_z * n_x)
+    z = (at // n_x) % n_z
+    x = at % n_x
+    for a in tl.static_range(3):
+        iy = tl.minimum(tl.maximum(y + a - 1, 0), n_y - 1)
+        for b in tl.static_range(3):
+            iz = tl.minimum(tl.maximum(z + b - 1, 0), n_z - 1)
+            for c in tl.static_range(3):
+                ix = tl.minimum(tl.maximum(x + c - 1, 0), n_x - 1)
+                tl.store(out_ptr + j * 27 + a * 9 + b * 3 + c,
+                         tl.load(mag_ptr + (iy * n_z + iz) * n_x + ix, mask=mask, other=0.0), mask=mask)
+
+
+# the detector's launches. every array comes in wrapped
+
 def smooth_partial_triton(mag, wts, out, partial):
     # mag, out (Y, Z, X), partial (Y, Z, 3), all float32
     n_y, n_z, n_x = mag.shape
-    t = torch.from_dlpack
-    smooth_stats_kernel[(n_y, n_z)](t(mag), t(wts), t(out), t(partial), n_z, n_x, len(wts) // 2, BLOCK=triton.next_power_of_2(n_x))
+    smooth_stats_kernel[(n_y, n_z)](mag, wts, out, partial, n_z, n_x, len(wts) // 2, BLOCK=triton.next_power_of_2(n_x))
 
 
 def depth_stats_triton(partial, mix, state, out, alpha):
     # mix (Z, Z), state and out (2, Y, Z), alpha (1,), all float32
     n_y, n_z, _ = partial.shape
-    t = torch.from_dlpack
-    depth_stats_kernel[(n_y, n_z)](t(partial), t(mix), t(state), t(out), t(alpha), n_y, n_z, SLOTS=triton.next_power_of_2(n_z))
+    depth_stats_kernel[(n_y, n_z)](partial, mix, state, out, alpha, n_y, n_z, SLOTS=triton.next_power_of_2(n_z))
 
 
 def peak_list_triton(sm, stats, count, idx, z, reach, block=256):
     # count (1,) int32, zeroed by the caller. fills idx[:count] (int32) and z[:count] (float32)
-    t = torch.from_dlpack
-    peak_list_kernel[(triton.cdiv(sm.size, block),)](t(sm), t(stats), t(count), t(idx), t(z), *sm.shape, reach, BLOCK=block)
+    peak_list_kernel[(triton.cdiv(sm.numel(), block),)](sm, stats, count, idx, z, *sm.shape, reach, BLOCK=block)
+
+
+def boxes_triton(mag, count, idx, out, block=64):
+    # count and idx from peak_list_triton. fills out[:count] (N, 27) float32, as many as fit
+    boxes_kernel[(triton.cdiv(len(out), block),)](mag, count, idx, out, *mag.shape, len(out), BLOCK=block)
 
 
 # svd filter: one row of the frame-against-frame matrix, out[j] = sum over i of conj(hist[j, i]) * new[i]
@@ -207,13 +231,15 @@ def gram_row_kernel(hist_ptr, new_ptr, out_ptr, n_values, n_blocks, BLOCK: tl.co
     tl.store(out_ptr + 2 * (j * n_blocks + b) + 1, tl.sum((h_re * x_im - h_im * x_re).to(tl.float64), axis=0))
 
 
-def gram_row_triton(hist, new, block=4096, exact=True):
-    # (n, P) complex64, (P,) complex64 -> (n,) complex128
-    n, n_values = hist.shape
-    n_blocks = triton.cdiv(n_values, block)
-    partial = cp.empty((n, n_blocks), dtype=cp.complex128)
-    gram_row_kernel[(n, n_blocks)](as_floats(hist), as_floats(new), as_floats(partial), n_values, n_blocks, BLOCK=block, EXACT=exact)
-    return partial.sum(axis=1)
+GRAM_BLOCK = 4096
+
+
+def gram_row_triton(hist, new, parts, exact=True):
+    # (n, P) complex64, (P,) complex64 -> parts (n, P / GRAM_BLOCK rounded up) complex128, all wrapped.
+    # the row is parts.sum(axis=1), quicker on the cpu than as one more launch
+    n, n_values = hist.shape[:2]
+    n_blocks = parts.shape[1]
+    gram_row_kernel[(n, n_blocks)](hist, new, parts, n_values, n_blocks, BLOCK=GRAM_BLOCK, EXACT=exact)
 
 
 # beamforming: delay and sum, all angles compounded, one output per point
@@ -521,26 +547,24 @@ def upsample_triton(ch, block=256):
     # (..., S) complex64 -> (..., 2 S)
     ch = cp.ascontiguousarray(ch, dtype=cp.complex64)
     out = cp.empty((*ch.shape[:-1], 2 * ch.shape[-1]), dtype=cp.complex64)
-    upsample_kernel[(triton.cdiv(ch.size, block),)](as_floats(ch), torch.from_dlpack(HALFWAY), as_floats(out), ch.size, ch.shape[-1],
+    upsample_kernel[(triton.cdiv(ch.size, block),)](as_floats(ch), HALFWAY, as_floats(out), ch.size, ch.shape[-1],
                                                     BLOCK=block, TAPS=len(HALFWAY))
     return out
 
 
-def das_grid_triton(ch2, x, y, z, t_tx, out, geom, z_from, z_to, tz=4, tx=16, warps=2):
-    # ch2 (A, R, E, 2 S) from upsample_triton, axes float32 with y the same mirrored, t_tx (A, Z * X * Y)
-    # fills rows z_from to z_to of out (Z * X * Y,) complex64
-    xy, rows, els, x_first, pitch = geom
-    row_y = cp.ascontiguousarray(xy[::els, 1])
+def das_grid_triton(ch2, x, y, z, row_y, t_tx, out, geom, z_from, z_to, tz=4, tx=8, warps=1):
+    # ch2 (A, R, E, 2 S) from upsample_triton viewed as int64, axes float32 with y the same mirrored, row_y (R,) y of
+    # each element row, t_tx (A, Z * X * Y), all wrapped. fills rows z_from to z_to of out (Z * X * Y,) complex64, wrapped
+    _, rows, els, x_first, pitch = geom
     n_x, n_y = len(x), len(y)
-    t = torch.from_dlpack
     das_grid_kernel[((n_y + 1) // 2, triton.cdiv(z_to - z_from, tz) * triton.cdiv(n_x, tx))](
-        t(ch2.view(cp.int64)), t(x), t(y), t(z), t(row_y), t(t_tx), as_floats(out), z_from, z_to, n_x, n_y, len(out), rows, els,
+        ch2, x, y, z, row_y, t_tx, out, z_from, z_to, n_x, n_y, len(out), rows, els,
         ch2.shape[-1] // 2, C, FS, F0, T0, F_NUMBER, x_first, pitch, TZ=tz, TX=tx, N_ANG=len(ch2), HALF=rows // 2, num_warps=warps)
 
 
 # weights for the value halfway between two samples, from the 16 around it: sinc under a kaiser window
 HALFWAY = np.sinc(np.arange(16) - 7.5) * np.kaiser(33, 5.0)[1::2]
-HALFWAY = cp.asarray(HALFWAY / HALFWAY.sum(), dtype=cp.float32)
+HALFWAY = wrap(cp.asarray(HALFWAY / HALFWAY.sum(), dtype=cp.float32))
 
 rx_xy = cp.ascontiguousarray(rx[:, :2])  # (N, 2), channel z is 0
 X_FIRST, PITCH_X = float(rx[0, 0]), float(rx[1, 0] - rx[0, 0])

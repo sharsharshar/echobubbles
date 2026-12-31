@@ -7,14 +7,15 @@ import ctypes
 import time
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import cupyx
 import scipy.linalg
 
 from gpu import *
-from kernels import (PITCH_X, X_FIRST, apply_weights_triton, das_grid_triton, das_triton, depth_stats_triton,
-                     filtered_magnitude_triton, gram_row_triton, peak_list_triton, rx_xy, smooth_partial_triton,
-                     upsample_triton)
+from kernels import (GRAM_BLOCK, PITCH_X, X_FIRST, apply_weights_triton, boxes_triton, das_grid_triton, das_triton,
+                     depth_stats_triton, filtered_magnitude_triton, gram_row_triton, peak_list_triton, rx_xy,
+                     smooth_partial_triton, upsample_triton, wrap)
 
 
 def one_blas_thread():
@@ -36,7 +37,7 @@ def as_int16(raw):
 def knee_gpu(zs):
     # algo.knee, same thresholds. smoothing by fft of a fixed size: cupyx's gaussian_filter1d
     # compiles a new kernel for every filter length, and the length changes nearly every frame
-    rising = cp.sort(zs if zs.dtype == cp.float64 else zs.astype(cp.float64))
+    rising = cp.sort(zs).astype(cp.float64)  # sorting them as float32 is quicker, same order
     n = len(rising)
     sigma = max(1, n // 100)
     r = int(4.0 * sigma + 0.5)  # scipy's filter radius
@@ -79,6 +80,11 @@ second_gradient = cp.ElementwiseKernel(
 
 # every 2nd of the 25 y planes, see notes.md
 PLANES = tuple(range(0, int(cfg["num_elev_planes"]), 2))
+
+# a frame has ~1,050 peaks before the threshold, 1 in 100 has over 1,900. reading back room for this many costs less than
+# asking how many first
+MAX_PEAKS = 4096
+MAX_BOXES = 2048  # and the values around this many. 4 of 1,302 frames had more, detect() goes back for those
 
 
 class Pipeline:
@@ -123,7 +129,9 @@ class Pipeline:
         idx = cp.asarray((zi * self.ny + yi) * self.nx + xi).ravel()
         self.coarse_pts = cp.ascontiguousarray(self.fine_pts[idx])
         self.coarse_ttx = cp.ascontiguousarray(self.fine_ttx[self.angles][:, idx])
-        self.axes = [cp.asarray(a, dtype=cp.float32) for a in (self.xc, self.y, self.zc)]
+        axes = [cp.asarray(a, dtype=cp.float32) for a in (self.xc, self.y, self.zc)]
+        row_y = cp.ascontiguousarray(self.geom[0][::len(e), 1])
+        self.grid = [wrap(a) for a in (*axes, row_y, self.coarse_ttx)]
         # the upsampled kernel does planes y and -y together, so it needs both
         self.linear = linear or not np.allclose(self.y, -self.y[::-1])
 
@@ -133,13 +141,15 @@ class Pipeline:
             self.ch_hist = cp.zeros((n, n_ang, n_rows, n_el, n_s), dtype=cp.complex64)
         # the points the svd matrix is made from, side by side in memory
         self.gram_hist = self.img_hist if gram_step == 1 else cp.zeros((n, len(range(0, len(idx), gram_step))), dtype=cp.complex64)
+        self.gram_parts = cp.empty((n, -(-self.gram_hist.shape[1] // GRAM_BLOCK)), dtype=cp.complex128)
         self.gram = np.zeros((n, n), dtype=np.complex128)
         self.count = 0
 
-        # step_ahead: the frame being beamformed ahead, in four pieces because finish() waits for the gpu four times.
-        # the first is the biggest, it has to last while the cpu works out the svd weights. cut at whole tiles (4 rows).
-        # the last one keeps the gpu busy after we return, while the caller does something with the positions
-        cuts = [0, *(4 * round(len(self.zc) * share / 4) for share in (0.4, 0.6, 0.8)), len(self.zc)]
+        # step_ahead: the frame being beamformed ahead, in two pieces because finish() waits for the gpu twice: for the
+        # svd matrix row and for the peaks. the first is the biggest, it has to last while the cpu works out the svd
+        # weights. cut at whole tiles (4 rows). the second keeps the gpu busy after we return, while the caller does
+        # something with the positions. frames that work out the threshold wait a third time, see detect()
+        cuts = [0, 4 * round(len(self.zc) * 0.6 / 4), len(self.zc)]
         self.pieces = list(zip(cuts[:-1], cuts[1:]))
         self.ahead, self.todo = None, []
 
@@ -154,7 +164,22 @@ class Pipeline:
                                     gaussian_filter1d(rows, depth_mm * 1e-3 / (self.zc[1] - self.zc[0]), axis=0),
                                     dtype=cp.float32)
         self.pool, self.pool_sizes = None, deque()
-        self.sm, self.first = None, True
+
+        # the filtered image and what the detector works in, the same memory every frame
+        n_z, n_x, n_y = self.coarse_shape
+        self.mag, self.sm = [cp.empty((n_y, n_z, n_x), dtype=cp.float32) for _ in range(2)]
+        self.partial = cp.empty((n_y, n_z, 3), dtype=cp.float32)
+        self.stats_state, self.stats = [cp.zeros((2, n_y, n_z), dtype=cp.float32) for _ in range(2)]
+        self.alphas = [wrap(cp.array([a], dtype=cp.float32)) for a in (1.0, self.alpha)]  # first frame, later frames
+        self.first = True
+        self.n_peaks = cp.zeros(1, dtype=cp.int32)
+        self.peak_idx, self.peak_z = cp.empty(self.mag.size, dtype=cp.int32), cp.empty(self.mag.size, dtype=cp.float32)
+        self.boxes = cp.empty((MAX_BOXES, 27), dtype=cp.float32)
+
+        # self.wrapped.mag is self.mag the way the kernels take it, and so on
+        self.wrapped = SimpleNamespace(**{name: wrap(getattr(self, name)) for name in (
+            "img_hist", "gram_hist", "gram_parts", "mag", "smooth_wts", "sm", "partial", "depth_mix", "stats_state",
+            "stats", "n_peaks", "peak_idx", "peak_z", "boxes")})
         self.times = {}
 
     def tick(self, name):
@@ -164,14 +189,15 @@ class Pipeline:
             self.times[name] = self.times.get(name, 0.0) + now - self.clock
             self.clock = now
 
-    def fetch(self, *arrays):
+    def fetch(self, *arrays, queue=True):
         # gpu arrays -> numpy. a piece of the next frame is queued behind the copies, so the gpu has work
-        # while we wait for them and while the cpu uses them
+        # while we wait for them and while the cpu uses them. queue=False: not this time
         out = [cupyx.empty_pinned(a.shape, a.dtype) for a in arrays]
         for a, o in zip(arrays, out):
             a.get(out=o, blocking=False)
         copied = cp.cuda.get_current_stream().record()
-        self.work_ahead()
+        if queue:
+            self.work_ahead()
         copied.synchronize()
         return out
 
@@ -195,48 +221,48 @@ class Pipeline:
         self.removed = c
         w = -top[slot] @ top.conj().T
         w[slot] += 1
-        return cp.asarray(w)
+        return cp.asarray(w.astype(np.complex64))
 
-    def detect(self, mag):
-        # algo.detect for one frame. mag (Y, Zc, Xc) gpu -> peak indices (N, 3) numpy, as (y, z, x)
-        if self.sm is None:
-            self.sm = cp.empty_like(mag)
-            self.partial = cp.empty((*mag.shape[:2], 3), dtype=cp.float32)
-            self.stats_state, self.stats = [cp.zeros((2, *mag.shape[:2]), dtype=cp.float32) for _ in range(2)]
-            self.n_peaks = cp.zeros(1, dtype=cp.int32)
-            self.alphas = [cp.array([a], dtype=cp.float32) for a in (1.0, self.alpha)]  # first frame, later frames
-            self.peak_idx, self.peak_z = cp.empty(mag.size, dtype=cp.int32), cp.empty(mag.size, dtype=cp.float32)
-        smooth_partial_triton(mag, self.smooth_wts, self.sm, self.partial)
-        depth_stats_triton(self.partial, self.depth_mix, self.stats_state, self.stats, self.alphas[0 if self.first else 1])
+    def detect(self):
+        # algo.detect for one frame, self.mag (Y, Zc, Xc) -> peak indices (N, 3) numpy, as (y, z, x), and the
+        # values around each peak (N, 3, 3, 3), which centroid() needs
+        t = self.wrapped
+        smooth_partial_triton(t.mag, t.smooth_wts, t.sm, t.partial)
+        depth_stats_triton(t.partial, t.depth_mix, t.stats_state, t.stats, self.alphas[0 if self.first else 1])
         self.first = False
         self.n_peaks.fill(0)
-        peak_list_triton(self.sm, self.stats, self.n_peaks, self.peak_idx, self.peak_z, self.min_distance)
-        # there are ~650 peaks. reading back 4096 costs less than asking how many first
-        n, flat, peak_zs = self.fetch(self.n_peaks, self.peak_idx[:4096], self.peak_z[:4096])
+        peak_list_triton(t.sm, t.stats, t.n_peaks, t.peak_idx, t.peak_z, self.min_distance)
+        boxes_triton(t.mag, t.n_peaks, t.peak_idx, t.boxes)
+        # when the threshold is due, the next frame's piece goes behind that instead, or it would wait for the piece
+        due = self.threshold is None or self.count % self.knee_every == 0
+        n, flat, peak_zs, boxes = self.fetch(self.n_peaks, self.peak_idx[:MAX_PEAKS], self.peak_z[:MAX_PEAKS], self.boxes, queue=not due)
         n = int(n[0])
-        if n > 4096:
+        if n > len(flat):
             flat, peak_zs = cp.asnumpy(self.peak_idx[:n]), cp.asnumpy(self.peak_z[:n])
+        if n > len(boxes):
+            more = cp.empty((n, 27), dtype=cp.float32)
+            boxes_triton(t.mag, t.n_peaks, t.peak_idx, wrap(more))
+            boxes = cp.asnumpy(more)
         # pool = the last knee_frames frames' peaks
         drop = self.pool_sizes.popleft() if len(self.pool_sizes) == self.knee_frames else 0
         self.pool_sizes.append(n)
         new = self.peak_z[:n]
         self.pool = new.copy() if self.pool is None else cp.concatenate([self.pool[drop:], new])
         if len(self.pool) < self.min_peaks:
-            return np.empty((0, 3), dtype=np.int64)
-        if self.threshold is None or self.count % self.knee_every == 0:
+            return np.empty((0, 3), dtype=np.int64), np.empty((0, 3, 3, 3), dtype=np.float32)
+        if due:
             self.threshold = self.knee_scale * float(self.fetch(knee_gpu(self.pool))[0])
-        keep = np.sort(flat[:n][peak_zs[:n] >= self.threshold])  # the peak list is unordered
-        return np.stack(np.unravel_index(keep, mag.shape), axis=1)
+        keep = np.flatnonzero(peak_zs[:n] >= self.threshold)
+        keep = keep[np.argsort(flat[keep])]  # the peak list is unordered
+        return np.stack(np.unravel_index(flat[keep], self.mag.shape), axis=1), boxes[keep].reshape(-1, 3, 3, 3)
 
-    def centroid(self, mag, peaks):
-        # algo.localize with window 3, all peaks at once -> (N, 3) mm (x, y, z)
+    def centroid(self, peaks, box):
+        # algo.localize with window 3, all peaks at once, both from detect() -> (N, 3) mm (x, y, z)
         p = peaks
         d = np.arange(-1, 2)
         raw = [p[:, i, None] + d for i in range(3)]                          # y, z, x indices, (N, 3) each
-        inside = [(i >= 0) & (i < s) for i, s in zip(raw, mag.shape)]
-        iy, iz, ix = [np.clip(i, 0, s - 1) for i, s in zip(raw, mag.shape)]
-        flat = (iy[:, :, None, None] * mag.shape[1] + iz[:, None, :, None]) * mag.shape[2] + ix[:, None, None, :]
-        box = self.fetch(mag.ravel()[cp.asarray(flat.ravel())])[0].reshape(flat.shape)  # (N, 3, 3, 3)
+        inside = [(i >= 0) & (i < s) for i, s in zip(raw, self.mag.shape)]
+        iy, iz, ix = [np.clip(i, 0, s - 1) for i, s in zip(raw, self.mag.shape)]
         ok = inside[0][:, :, None, None] & inside[1][:, None, :, None] & inside[2][:, None, None, :]
         w = np.where(ok, box - np.where(ok, box, np.inf).min(axis=(1, 2, 3), keepdims=True), 0)
         total = w.sum(axis=(1, 2, 3))
@@ -271,13 +297,14 @@ class Pipeline:
         return x_mm, z_mm
 
     def upload(self, raw):
-        # -> the preprocessed frame, and what gets beamformed: the elements and angles in use, upsampled
+        # -> the preprocessed frame, and what beamform() takes: the elements and angles in use, upsampled
         frame = cp.asarray(raw)
         if frame.dtype == cp.int16:
             frame = frame.astype(cp.float32).view(cp.complex64)[..., 0]
         frame = preprocess(frame[None], cfg, xp=cp)[0]
         ch = frame if (self.elem_step == 1 and len(self.angles) == n_ang) else frame[self.angles][:, :, ::self.elem_step]
-        return frame, ch if self.linear else upsample_triton(ch)
+        # as int64 so the kernel reads re and im together
+        return frame, ch if self.linear else wrap(upsample_triton(ch).view(cp.int64))
 
     def beamform(self, ch, img, z_from, z_to):
         # rows z_from to z_to of the coarse grid, into their place in img
@@ -286,7 +313,7 @@ class Pipeline:
             at = slice(z_from * row, z_to * row)
             img[at] = das_triton(ch, self.coarse_pts[at], self.coarse_ttx[:, at], self.block, warps=self.warps, geom=self.geom)
         else:
-            das_grid_triton(ch, *self.axes, self.coarse_ttx, img, self.geom, z_from, z_to)
+            das_grid_triton(ch, *self.grid, wrap(img), self.geom, z_from, z_to)
 
     def step(self, raw):
         # raw: one frame, numpy, (A, R, E, S) complex64 or (A, R, E, S, 2) int16 -> (N, 3) positions in mm (x, y, z)
@@ -325,7 +352,9 @@ class Pipeline:
             self.ch_hist[slot] = frame
         if self.gram_step > 1:
             self.gram_hist[slot] = img[::self.gram_step]
-        row, = self.fetch(gram_row_triton(self.gram_hist, self.gram_hist[slot], exact=self.exact_gram))
+        t = self.wrapped
+        gram_row_triton(t.gram_hist, t.gram_hist[slot], t.gram_parts, exact=self.exact_gram)
+        row = self.fetch(self.gram_parts)[0].sum(axis=1)
         self.gram[slot, :], self.gram[:, slot] = row, row.conj()
         self.tick("history + gram row")
         self.frame_out = self.count - 1 - self.delay
@@ -335,15 +364,15 @@ class Pipeline:
         w = self.weights(m, self.frame_out % self.n)
         self.tick("svd weights")
 
-        mag = filtered_magnitude_triton(self.img_hist[:m], w, self.coarse_shape)  # (Y, Zc, Xc)
+        filtered_magnitude_triton(t.img_hist[:m], w, t.mag)
         self.tick("filter image")
 
-        peaks = self.detect(mag)
+        peaks, boxes = self.detect()
         self.tick("detect")
         if len(peaks) == 0:
             return np.empty((0, 3))
 
-        pos = self.centroid(mag, peaks)
+        pos = self.centroid(peaks, boxes)
         self.tick("positions")
         if self.refine:
             filt_ch = apply_weights_triton(self.ch_hist[:m], w)
